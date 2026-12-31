@@ -1,0 +1,1180 @@
+import asyncio
+import base64
+import binascii
+import html
+import logging
+from datetime import datetime
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramError
+from aiogram.filters import Command, CommandStart
+from aiogram.filters.command import CommandObject
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from sqlalchemy import func, select
+
+from .config import get_settings
+from .database import SessionLocal, init_db
+from .keyboards import (
+    back_row,
+    button,
+    main_menu,
+    markup,
+    orders_keyboard,
+    products_keyboard,
+    services_keyboard,
+    users_keyboard,
+)
+from .models import AuditLog, Order, Product, Service, Setting, User, utcnow
+from .services import (
+    BusinessError,
+    adjust_wallet,
+    approve_order,
+    create_card_order,
+    create_topup_order,
+    get_or_create_user,
+    reject_order,
+    renew_service,
+    set_user_blocked,
+    wallet_purchase,
+)
+from .wireguard import ProvisioningError, build_config, get_provisioner
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
+settings = get_settings()
+router = Router()
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in settings.admin_ids
+
+
+def esc(value) -> str:
+    return html.escape(str(value if value is not None else ""))
+
+
+def format_datetime(value: datetime | None) -> str:
+    if value is None:
+        return "—"
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=utcnow().tzinfo)
+    return value.strftime("%Y-%m-%d %H:%M UTC")
+
+
+async def edit_or_answer(callback: CallbackQuery, text: str, reply_markup=None) -> None:
+    try:
+        await callback.message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest:
+        await callback.message.answer(text, reply_markup=reply_markup)
+
+
+async def ensure_user(telegram_user) -> User:
+    async with SessionLocal() as session:
+        user = await get_or_create_user(session, telegram_user)
+        await session.commit()
+        return user
+
+
+async def get_setting(session, key: str, default: str = "") -> str:
+    item = await session.get(Setting, key)
+    return item.value if item else default
+
+
+async def set_setting(session, key: str, value: str) -> None:
+    item = await session.get(Setting, key)
+    if item is None:
+        item = Setting(key=key, value=value)
+        session.add(item)
+    else:
+        item.value = value
+
+
+async def bank_details(session) -> dict[str, str]:
+    return {
+        "card": await get_setting(session, "bank_card_number", settings.bank_card_number),
+        "account": await get_setting(session, "bank_account_name", settings.bank_account_name),
+        "description": await get_setting(session, "bank_description", settings.bank_description),
+    }
+
+
+async def maintenance_enabled() -> bool:
+    async with SessionLocal() as session:
+        return (await get_setting(session, "maintenance", "false")).lower() == "true"
+
+
+async def notify_admins(bot: Bot, text: str) -> None:
+    for admin_id in settings.admin_ids:
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception:
+            logger.warning("Could not notify admin %s", admin_id, exc_info=True)
+
+
+def payment_instructions(order: Order, details: dict[str, str]) -> str:
+    return (
+        f"🧾 سفارش <b>{esc(order.order_ref)}</b> با شناسه <b>{order.id}</b> ایجاد شد.\n"
+        f"مبلغ: <b>{order.amount_toman:,} تومان</b>\n\n"
+        f"💳 کارت: {esc(details['card'] or 'توسط مدیر تنظیم نشده')}\n"
+        f"🏦 نام: {esc(details['account'] or 'توسط مدیر تنظیم نشده')}\n"
+        f"📝 {esc(details['description'])}\n\n"
+        f"پس از واریز، رسید را با دستور زیر ارسال کنید:\n"
+        f"<code>/receipt {order.id} توضیح رسید</code>"
+    )
+
+
+# ---------------------------------------------------------------------------
+# User commands
+# ---------------------------------------------------------------------------
+
+
+@router.message(CommandStart())
+@router.message(Command("menu"))
+async def start_handler(message: Message) -> None:
+    if message.from_user is None:
+        return
+    user = await ensure_user(message.from_user)
+    if user.is_blocked:
+        await message.answer("حساب شما مسدود شده است. با پشتیبانی تماس بگیرید.")
+        return
+    if await maintenance_enabled() and not is_admin(user.telegram_id):
+        await message.answer("سامانه موقتاً در حالت تعمیرات است. لطفاً بعداً مراجعه کنید.")
+        return
+    await message.answer(
+        f"سلام {esc(message.from_user.full_name)} 🌹\nانتخاب کنید:",
+        reply_markup=main_menu(is_admin(user.telegram_id)),
+    )
+
+
+@router.message(Command("help"))
+async def help_command(message: Message) -> None:
+    await message.answer(help_text(), reply_markup=main_menu(is_admin(message.from_user.id)))
+
+
+@router.callback_query(F.data == "help:show")
+async def help_callback(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await edit_or_answer(callback, help_text(), main_menu(is_admin(callback.from_user.id)))
+
+
+@router.callback_query(F.data == "menu:main")
+async def main_menu_callback(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await edit_or_answer(
+        callback,
+        "منوی اصلی",
+        main_menu(is_admin(callback.from_user.id)),
+    )
+
+
+def help_text() -> str:
+    return (
+        "❓ <b>راهنما</b>\n"
+        "<code>/buy</code> — خرید سرویس\n"
+        "<code>/my_services</code> — سرویس‌های من\n"
+        "<code>/config SERVICE_REF</code> — دریافت فایل کانفیگ\n"
+        "<code>/renew SERVICE_REF</code> — تمدید با کیف پول\n"
+        "<code>/wallet</code> — موجودی کیف پول\n"
+        "<code>/topup AMOUNT</code> — درخواست افزایش موجودی\n"
+        "<code>/receipt ORDER_ID توضیح</code> — ارسال رسید\n"
+        "مدیر می‌تواند از <code>/admin</code> وارد پنل تلگرام شود."
+    )
+
+
+async def show_product_list(message: Message) -> None:
+    async with SessionLocal() as session:
+        result = await session.execute(select(Product).where(Product.is_active.is_(True)).order_by(Product.id))
+        products = result.scalars().all()
+    if not products:
+        await message.answer("محصول فعالی ثبت نشده است.")
+        return
+    await message.answer("📦 محصولات موجود:", reply_markup=products_keyboard(products))
+
+
+@router.message(Command("buy"))
+async def buy_command(message: Message) -> None:
+    await show_product_list(message)
+
+
+@router.callback_query(F.data == "buy:list")
+async def buy_list_callback(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await show_product_list(callback.message)
+
+
+async def show_product(message: Message, product_id: int) -> None:
+    async with SessionLocal() as session:
+        product = await session.get(Product, product_id)
+    if product is None or not product.is_active:
+        await message.answer("این محصول در دسترس نیست.")
+        return
+    traffic = "نامحدود" if product.traffic_mb == 0 else f"{product.traffic_mb:,} مگابایت"
+    text = (
+        f"📦 <b>{esc(product.name)}</b>\n"
+        f"{esc(product.description or '')}\n\n"
+        f"💰 قیمت: <b>{product.price_toman:,} تومان</b>\n"
+        f"⏳ اعتبار: {product.days} روز\n"
+        f"📊 حجم: {traffic}\n"
+        f"🌐 Endpoint: <code>{esc(product.endpoint)}</code>"
+    )
+    keyboard = markup([
+        [button("👛 پرداخت با کیف پول", f"buy:wallet:{product.id}")],
+        [button("💳 کارت به کارت", f"buy:card:{product.id}")],
+        back_row("buy:list"),
+    ])
+    await message.answer(text, reply_markup=keyboard)
+
+
+@router.callback_query(F.data.startswith("buy:product:"))
+async def product_callback(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await show_product(callback.message, int(callback.data.rsplit(":", 1)[1]))
+
+
+@router.callback_query(F.data.startswith("buy:wallet:"))
+async def wallet_buy_callback(callback: CallbackQuery) -> None:
+    product_id = int(callback.data.rsplit(":", 1)[1])
+    await callback.answer("در حال پردازش خرید…")
+    try:
+        await ensure_user(callback.from_user)
+        async with SessionLocal() as session:
+            service = await wallet_purchase(session, callback.from_user.id, product_id, get_provisioner())
+        config = build_config(service)
+        await callback.message.answer(
+            f"✅ خرید موفق شد.\nشناسه سرویس: <code>{esc(service.service_ref)}</code>\n"
+            f"انقضا: {format_datetime(service.expires_at)}\nفایل کانفیگ هم ارسال شد."
+        )
+        await callback.message.answer_document(
+            document=BufferedInputFile(config.encode(), filename=f"{service.service_ref}.conf")
+        )
+    except (BusinessError, ProvisioningError) as exc:
+        await callback.message.answer(f"❌ {esc(exc)}")
+    except Exception:
+        logger.exception("Wallet purchase failed")
+        await callback.message.answer("❌ خطای غیرمنتظره؛ مبلغ کسر نشده یا عملیات بررسی شد. دوباره تلاش کنید.")
+
+
+@router.callback_query(F.data.startswith("buy:card:"))
+async def card_buy_callback(callback: CallbackQuery) -> None:
+    product_id = int(callback.data.rsplit(":", 1)[1])
+    await callback.answer()
+    try:
+        await ensure_user(callback.from_user)
+        async with SessionLocal() as session:
+            order = await create_card_order(session, callback.from_user.id, product_id)
+            details = await bank_details(session)
+        await callback.message.answer(payment_instructions(order, details))
+        await notify_admins(callback.bot, f"🧾 سفارش جدید #{order.id} در انتظار بررسی است.")
+    except (BusinessError, ProvisioningError) as exc:
+        await callback.message.answer(f"❌ {esc(exc)}")
+    except Exception:
+        logger.exception("Card order creation failed")
+        await callback.message.answer("❌ ایجاد سفارش با خطا مواجه شد.")
+
+
+@router.message(Command("wallet"))
+@router.callback_query(F.data == "wallet:show")
+async def wallet_handler(event: Message | CallbackQuery) -> None:
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+        message = event.message
+        telegram_user = event.from_user
+    else:
+        message = event
+        telegram_user = event.from_user
+    user = await ensure_user(telegram_user)
+    await message.answer(
+        f"👛 موجودی کیف پول: <b>{user.wallet_balance:,} تومان</b>\n"
+        "برای افزایش موجودی از <code>/topup AMOUNT</code> استفاده کنید.",
+        reply_markup=markup([[button("💳 افزایش موجودی", "wallet:topup_help")], back_row()]),
+    )
+
+
+@router.callback_query(F.data == "wallet:topup_help")
+async def topup_help_callback(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.answer("برای درخواست افزایش موجودی بنویسید:\n<code>/topup 100000</code>")
+
+
+@router.message(Command("topup"))
+async def topup_command(message: Message, command: CommandObject) -> None:
+    if not command.args:
+        await message.answer("مبلغ را وارد کنید؛ مثال: <code>/topup 100000</code>")
+        return
+    try:
+        amount = int(command.args.strip())
+        await ensure_user(message.from_user)
+        async with SessionLocal() as session:
+            order = await create_topup_order(session, message.from_user.id, amount)
+            details = await bank_details(session)
+        await message.answer(payment_instructions(order, details))
+        await notify_admins(message.bot, f"💰 درخواست شارژ #{order.id} به مبلغ {amount:,} تومان.")
+    except (ValueError, BusinessError) as exc:
+        await message.answer(f"❌ {esc(exc) if isinstance(exc, BusinessError) else 'مبلغ معتبر نیست.'}")
+
+
+@router.message(Command("receipt"))
+async def receipt_command(message: Message, command: CommandObject) -> None:
+    if not command.args:
+        await message.answer("فرمت: <code>/receipt ORDER_ID توضیح رسید</code>")
+        return
+    parts = command.args.split(maxsplit=1)
+    try:
+        order_id = int(parts[0])
+    except ValueError:
+        await message.answer("شناسه سفارش معتبر نیست.")
+        return
+    async with SessionLocal() as session:
+        order = await session.get(Order, order_id)
+        if order is None or order.user_id != message.from_user.id:
+            await message.answer("سفارش یافت نشد.")
+            return
+        if order.status != "pending":
+            await message.answer("این سفارش قبلاً بررسی شده است.")
+            return
+        if message.photo:
+            order.receipt_file_id = message.photo[-1].file_id
+            order.receipt_text = message.caption or (parts[1] if len(parts) > 1 else "")
+        elif message.document:
+            order.receipt_file_id = message.document.file_id
+            order.receipt_text = message.caption or (parts[1] if len(parts) > 1 else "")
+        else:
+            if len(parts) < 2 or not parts[1].strip():
+                await message.answer("لطفاً عکس/فایل رسید یا توضیح رسید را همراه دستور ارسال کنید.")
+                return
+            order.receipt_text = parts[1].strip()
+        await session.commit()
+    await message.answer("✅ رسید ثبت شد و برای مدیر ارسال شد.")
+    await notify_admins(message.bot, f"📎 رسید جدید برای سفارش #{order.id} ثبت شد.")
+
+
+async def show_services(message: Message, user_id: int) -> None:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Service).where(Service.user_id == user_id).order_by(Service.id.desc())
+        )
+        services = result.scalars().all()
+    if not services:
+        await message.answer("هنوز سرویسی ندارید. از /buy خرید کنید.")
+        return
+    await message.answer("📡 سرویس‌های شما:", reply_markup=services_keyboard(services))
+
+
+@router.message(Command("my_services"))
+async def my_services_command(message: Message) -> None:
+    await show_services(message, message.from_user.id)
+
+
+@router.callback_query(F.data == "services:list")
+async def services_list_callback(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await show_services(callback.message, callback.from_user.id)
+
+
+async def service_details(session, service: Service) -> str:
+    product = await session.get(Product, service.product_id)
+    used_mb = service.traffic_used_bytes / (1024 * 1024)
+    total_mb = service.traffic_total_bytes / (1024 * 1024)
+    traffic = "نامحدود" if not service.traffic_total_bytes else f"{used_mb:.1f} / {total_mb:.1f} مگابایت"
+    return (
+        f"📡 <b>{esc(product.name if product else service.service_ref)}</b>\n"
+        f"شناسه: <code>{esc(service.service_ref)}</code>\n"
+        f"نام کاربری: <code>{esc(service.username)}</code>\n"
+        f"وضعیت: {'✅ فعال' if service.is_active else '⛔ غیرفعال'}\n"
+        f"انقضا: {format_datetime(service.expires_at)}\n"
+        f"ترافیک: {traffic}\n"
+        f"Endpoint: <code>{esc(service.endpoint)}</code>"
+    )
+
+
+def service_keyboard(service: Service):
+    return markup([
+        [button("📄 دریافت کانفیگ", f"service:config:{service.id}")],
+        [button("🔄 تمدید با کیف پول", f"service:renew:{service.id}")],
+        back_row("services:list"),
+    ])
+
+
+async def show_service(message: Message, service: Service) -> None:
+    async with SessionLocal() as session:
+        text = await service_details(session, service)
+    await message.answer(text, reply_markup=service_keyboard(service))
+
+
+@router.callback_query(F.data.startswith("service:open:"))
+async def service_open_callback(callback: CallbackQuery) -> None:
+    await callback.answer()
+    service_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        service = await session.get(Service, service_id)
+        if service is None or service.user_id != callback.from_user.id:
+            await callback.message.answer("سرویس یافت نشد.")
+            return
+        text = await service_details(session, service)
+    await callback.message.answer(text, reply_markup=service_keyboard(service))
+
+
+async def send_config(message: Message, service: Service) -> None:
+    config = build_config(service)
+    await message.answer_document(
+        document=BufferedInputFile(config.encode(), filename=f"{service.service_ref}.conf")
+    )
+
+
+@router.callback_query(F.data.startswith("service:config:"))
+async def service_config_callback(callback: CallbackQuery) -> None:
+    await callback.answer()
+    service_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        service = await session.get(Service, service_id)
+        if service is None or service.user_id != callback.from_user.id:
+            await callback.message.answer("سرویس یافت نشد.")
+            return
+        try:
+            await send_config(callback.message, service)
+        except Exception:
+            logger.exception("Could not build client config")
+            await callback.message.answer("❌ ساخت کانفیگ با خطا مواجه شد.")
+
+
+@router.message(Command("config"))
+async def config_command(message: Message, command: CommandObject) -> None:
+    if not command.args:
+        await message.answer("فرمت: <code>/config SERVICE_REF</code>")
+        return
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Service).where(
+                Service.service_ref == command.args.strip(),
+                Service.user_id == message.from_user.id,
+            )
+        )
+        service = result.scalar_one_or_none()
+        if service is None:
+            await message.answer("سرویس یافت نشد.")
+            return
+        try:
+            await send_config(message, service)
+        except Exception:
+            logger.exception("Could not build client config")
+            await message.answer("❌ ساخت کانفیگ با خطا مواجه شد.")
+
+
+async def renew_from_message(message: Message, user_id: int, service_ref: str) -> None:
+    try:
+        async with SessionLocal() as session:
+            service = await renew_service(session, user_id, service_ref)
+        await message.answer(
+            f"✅ تمدید موفق شد.\nشناسه: <code>{esc(service.service_ref)}</code>\n"
+            f"انقضای جدید: {format_datetime(service.expires_at)}"
+        )
+    except BusinessError as exc:
+        await message.answer(f"❌ {esc(exc)}")
+    except Exception:
+        logger.exception("Renewal failed")
+        await message.answer("❌ تمدید با خطا مواجه شد.")
+
+
+@router.message(Command("renew"))
+async def renew_command(message: Message, command: CommandObject) -> None:
+    if not command.args:
+        await message.answer("فرمت: <code>/renew SERVICE_REF</code>")
+        return
+    await renew_from_message(message, message.from_user.id, command.args.strip())
+
+
+@router.callback_query(F.data.startswith("service:renew:"))
+async def service_renew_callback(callback: CallbackQuery) -> None:
+    await callback.answer("در حال تمدید…")
+    service_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        service = await session.get(Service, service_id)
+        if service is None or service.user_id != callback.from_user.id:
+            await callback.message.answer("سرویس یافت نشد.")
+            return
+        ref = service.service_ref
+    await renew_from_message(callback.message, callback.from_user.id, ref)
+
+
+# ---------------------------------------------------------------------------
+# Administrator panel (entirely inside Telegram)
+# ---------------------------------------------------------------------------
+
+
+class ProductForm(StatesGroup):
+    name = State()
+    description = State()
+    price = State()
+    days = State()
+    traffic = State()
+    endpoint = State()
+    server_key = State()
+
+
+class CreditForm(StatesGroup):
+    amount = State()
+    reason = State()
+
+
+class SettingsForm(StatesGroup):
+    card = State()
+    account = State()
+    description = State()
+
+
+class BroadcastForm(StatesGroup):
+    text = State()
+
+
+@router.message(Command("cancel"))
+async def cancel_handler(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer("عملیات لغو شد.")
+
+
+async def admin_panel(message: Message) -> None:
+    async with SessionLocal() as session:
+        users_count = await session.scalar(select(func.count()).select_from(User))
+        orders_count = await session.scalar(select(func.count()).select_from(Order))
+        pending_count = await session.scalar(select(func.count()).select_from(Order).where(Order.status == "pending"))
+        products_count = await session.scalar(select(func.count()).select_from(Product))
+    await message.answer(
+        "🛠️ <b>پنل مدیریت تلگرام</b>\n"
+        f"کاربران: {users_count or 0} | محصولات: {products_count or 0}\n"
+        f"سفارش‌ها: {orders_count or 0} | در انتظار: {pending_count or 0}"
+    )
+    # Send the actual admin keyboard separately to keep the dashboard text simple.
+    from .keyboards import admin_menu
+
+    await message.answer("بخش موردنظر را انتخاب کنید:", reply_markup=admin_menu())
+
+
+@router.message(Command("admin"))
+async def admin_command(message: Message) -> None:
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ دسترسی مدیر ندارید.")
+        return
+    await ensure_user(message.from_user)
+    await admin_panel(message)
+
+
+@router.callback_query(F.data == "admin:open")
+async def admin_open_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی مدیر ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    await admin_panel(callback.message)
+
+
+@router.callback_query(F.data == "admin:products")
+async def admin_products_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        result = await session.execute(select(Product).order_by(Product.id.desc()))
+        products = result.scalars().all()
+    text = "📦 محصولات" if products else "📦 هنوز محصولی ثبت نشده است."
+    await edit_or_answer(callback, text, products_keyboard(products, admin=True))
+
+
+@router.callback_query(F.data == "admin:add_product")
+async def admin_add_product_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    await state.set_state(ProductForm.name)
+    await callback.message.answer("نام محصول را ارسال کنید یا /cancel بزنید.")
+
+
+@router.callback_query(F.data.startswith("admin:product:toggle:"))
+async def admin_product_toggle_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    product_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        product = await session.get(Product, product_id)
+        if product is None:
+            await callback.answer("محصول یافت نشد.", show_alert=True)
+            return
+        product.is_active = not product.is_active
+        session.add(AuditLog(
+            admin_id=callback.from_user.id,
+            action="toggle_product",
+            target=str(product.id),
+            details=f"active={product.is_active}",
+        ))
+        await session.commit()
+    await callback.answer("وضعیت محصول تغییر کرد.")
+    await edit_or_answer(callback, f"محصول #{product.id} به‌روز شد.", products_keyboard([product], admin=True))
+
+
+@router.callback_query(F.data.startswith("admin:product:"))
+async def admin_product_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    product_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        product = await session.get(Product, product_id)
+    if product is None:
+        await callback.message.answer("محصول یافت نشد.")
+        return
+    text = (
+        f"📦 <b>{esc(product.name)}</b>\n"
+        f"وضعیت: {'فعال' if product.is_active else 'غیرفعال'}\n"
+        f"قیمت: {product.price_toman:,} تومان | روز: {product.days} | حجم MB: {product.traffic_mb}\n"
+        f"Endpoint: <code>{esc(product.endpoint)}</code>"
+    )
+    keyboard = markup([
+        [button("تغییر وضعیت", f"admin:product:toggle:{product.id}")],
+        back_row("admin:products"),
+    ])
+    await edit_or_answer(callback, text, keyboard)
+
+
+@router.message(ProductForm.name)
+async def product_form_name(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    value = (message.text or "").strip()
+    if not value:
+        await message.answer("نام نمی‌تواند خالی باشد.")
+        return
+    await state.update_data(name=value)
+    await state.set_state(ProductForm.description)
+    await message.answer("توضیحات محصول را ارسال کنید یا /skip بزنید.")
+
+
+@router.message(ProductForm.description)
+async def product_form_description(message: Message, state: FSMContext) -> None:
+    value = (message.text or "").strip()
+    await state.update_data(description=None if value == "/skip" else value)
+    await state.set_state(ProductForm.price)
+    await message.answer("قیمت به تومان را عدد وارد کنید.")
+
+
+@router.message(ProductForm.price)
+async def product_form_price(message: Message, state: FSMContext) -> None:
+    try:
+        value = int((message.text or "").strip())
+        if value < 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("قیمت باید عدد صحیح غیرمنفی باشد.")
+        return
+    await state.update_data(price=value)
+    await state.set_state(ProductForm.days)
+    await message.answer("مدت اعتبار را برحسب روز وارد کنید.")
+
+
+@router.message(ProductForm.days)
+async def product_form_days(message: Message, state: FSMContext) -> None:
+    try:
+        value = int((message.text or "").strip())
+        if value <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("مدت باید عدد صحیح مثبت باشد.")
+        return
+    await state.update_data(days=value)
+    await state.set_state(ProductForm.traffic)
+    await message.answer("حجم را به مگابایت وارد کنید؛ برای نامحدود عدد 0 را بزنید.")
+
+
+@router.message(ProductForm.traffic)
+async def product_form_traffic(message: Message, state: FSMContext) -> None:
+    try:
+        value = int((message.text or "").strip())
+        if value < 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("حجم باید عدد صحیح غیرمنفی باشد.")
+        return
+    await state.update_data(traffic=value)
+    await state.set_state(ProductForm.endpoint)
+    await message.answer("Endpoint سرور را وارد کنید؛ مثال: vpn.example.com:51820")
+
+
+@router.message(ProductForm.endpoint)
+async def product_form_endpoint(message: Message, state: FSMContext) -> None:
+    value = (message.text or "").strip()
+    if ":" not in value or not value.rsplit(":", 1)[1].isdigit():
+        await message.answer("Endpoint معتبر نیست؛ مثال: vpn.example.com:51820")
+        return
+    await state.update_data(endpoint=value)
+    await state.set_state(ProductForm.server_key)
+    await message.answer("Public Key سرور WireGuard را ارسال کنید.")
+
+
+@router.message(ProductForm.server_key)
+async def product_form_server_key(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    value = (message.text or "").strip()
+    try:
+        if len(base64.b64decode(value, validate=True)) != 32:
+            raise ValueError
+    except (ValueError, binascii.Error):
+        await message.answer("Public Key مربوط به WireGuard معتبر نیست.")
+        return
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        product = Product(
+            name=data["name"],
+            description=data.get("description"),
+            price_toman=data["price"],
+            days=data["days"],
+            traffic_mb=data["traffic"],
+            endpoint=data["endpoint"],
+            server_public_key=value,
+            allowed_ips="0.0.0.0/0, ::/0",
+            dns=settings.wireguard_dns,
+            is_active=True,
+        )
+        session.add(product)
+        await session.flush()
+        session.add(AuditLog(
+            admin_id=message.from_user.id,
+            action="create_product",
+            target=str(product.id),
+            details=product.name,
+        ))
+        await session.commit()
+    await state.clear()
+    await message.answer(f"✅ محصول #{product.id} ایجاد شد.")
+
+
+@router.callback_query(F.data == "admin:orders")
+async def admin_orders_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        result = await session.execute(select(Order).order_by(Order.id.desc()).limit(30))
+        orders = result.scalars().all()
+    await edit_or_answer(
+        callback,
+        "🧾 آخرین سفارش‌ها" if orders else "🧾 سفارشی وجود ندارد.",
+        orders_keyboard(orders),
+    )
+
+
+async def order_details(session, order: Order) -> tuple[str, User | None, Product | None]:
+    user = await session.get(User, order.user_id)
+    product = await session.get(Product, order.product_id) if order.product_id else None
+    receipt = order.receipt_text or ("فایل رسید ارسال شده" if order.receipt_file_id else "—")
+    text = (
+        f"🧾 سفارش #{order.id} · <code>{esc(order.order_ref)}</code>\n"
+        f"نوع: {esc(order.kind)} | روش: {esc(order.payment_method)}\n"
+        f"کاربر: <code>{order.user_id}</code> | محصول: {esc(product.name if product else 'شارژ کیف پول')}\n"
+        f"مبلغ: <b>{order.amount_toman:,} تومان</b> | وضعیت: <b>{esc(order.status)}</b>\n"
+        f"رسید: {esc(receipt)}\n"
+        f"توضیح مدیر: {esc(order.admin_note or '—')}"
+    )
+    return text, user, product
+
+
+@router.callback_query(F.data.startswith("admin:order:approve:"))
+async def admin_order_approve_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    await callback.answer("در حال تأیید…")
+    order = None
+    service = None
+    config = None
+    try:
+        async with SessionLocal() as session:
+            order = await approve_order(session, order_id, callback.from_user.id, get_provisioner())
+            if order.kind == "purchase":
+                result = await session.execute(select(Service).where(Service.order_id == order.id))
+                service = result.scalar_one_or_none()
+    except (BusinessError, ProvisioningError) as exc:
+        await callback.message.answer(f"❌ {esc(exc)}")
+        return
+    except Exception:
+        logger.exception("Order approval failed")
+        await callback.message.answer("❌ تأیید با خطا مواجه شد؛ سفارش به وضعیت قبلی برگردانده شد.")
+        return
+
+    # The database transaction is already committed. A Telegram delivery
+    # failure must not be reported as a failed/pending financial order.
+    try:
+        if service is not None:
+            config = build_config(service)
+        if service is not None and config is not None:
+            await callback.bot.send_message(
+                order.user_id,
+                f"✅ سفارش شما تأیید شد. شناسه سرویس: <code>{esc(service.service_ref)}</code>",
+            )
+            await callback.bot.send_document(
+                order.user_id,
+                document=BufferedInputFile(config.encode(), filename=f"{service.service_ref}.conf"),
+            )
+        else:
+            await callback.bot.send_message(order.user_id, f"✅ درخواست #{order.id} تأیید و کیف پول شارژ شد.")
+    except Exception:
+        logger.exception("Approved order notification failed")
+        if service is not None:
+            try:
+                await callback.bot.send_message(
+                    order.user_id,
+                    f"✅ سفارش تأیید شد. برای دریافت مجدد کانفیگ از <code>/config {esc(service.service_ref)}</code> استفاده کنید.",
+                )
+            except Exception:
+                logger.exception("Could not send fallback config notification")
+    await edit_or_answer(callback, f"✅ سفارش #{order_id} تأیید شد.")
+
+
+@router.callback_query(F.data.startswith("admin:order:reject:"))
+async def admin_order_reject_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    try:
+        async with SessionLocal() as session:
+            order = await reject_order(session, order_id, callback.from_user.id, "رد شده توسط مدیر")
+        await callback.bot.send_message(order.user_id, f"❌ سفارش #{order.id} رد شد.")
+        await edit_or_answer(callback, f"❌ سفارش #{order_id} رد شد.")
+    except BusinessError as exc:
+        await callback.answer(str(exc), show_alert=True)
+
+
+@router.callback_query(F.data.startswith("admin:order:receipt:"))
+async def admin_order_receipt_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        order = await session.get(Order, order_id)
+        if order is None or not order.receipt_file_id:
+            await callback.answer("فایل رسید یافت نشد.", show_alert=True)
+            return
+        await callback.message.answer_document(document=order.receipt_file_id)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin:order:"))
+async def admin_order_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        order = await session.get(Order, order_id)
+        if order is None:
+            await callback.message.answer("سفارش یافت نشد.")
+            return
+        text, _, _ = await order_details(session, order)
+    rows = []
+    if order.status == "pending":
+        rows.append([
+            button("✅ تأیید", f"admin:order:approve:{order.id}"),
+            button("❌ رد", f"admin:order:reject:{order.id}"),
+        ])
+    if order.receipt_file_id:
+        rows.append([button("📎 مشاهده فایل رسید", f"admin:order:receipt:{order.id}")])
+    rows.append(back_row("admin:orders"))
+    await edit_or_answer(callback, text, markup(rows))
+
+
+@router.callback_query(F.data == "admin:users")
+async def admin_users_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        result = await session.execute(select(User).order_by(User.telegram_id.desc()).limit(30))
+        users = result.scalars().all()
+    await edit_or_answer(
+        callback,
+        "👥 آخرین کاربران" if users else "👥 کاربری وجود ندارد.",
+        users_keyboard(users),
+    )
+
+
+@router.callback_query(F.data.startswith("admin:user:block:"))
+async def admin_user_block_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    user_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        user = await session.get(User, user_id)
+        if user is None:
+            await callback.answer("کاربر یافت نشد.", show_alert=True)
+            return
+        user = await set_user_blocked(session, callback.from_user.id, user_id, not user.is_blocked)
+    await callback.answer("وضعیت کاربر تغییر کرد.")
+    await edit_or_answer(callback, f"کاربر <code>{user_id}</code> به‌روز شد.", users_keyboard([user]))
+
+
+@router.callback_query(F.data.startswith("admin:user:credit:"))
+async def admin_user_credit_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    user_id = int(callback.data.rsplit(":", 1)[1])
+    await callback.answer()
+    await state.set_state(CreditForm.amount)
+    await state.update_data(user_id=user_id)
+    await callback.message.answer("مبلغ افزایش/کاهش اعتبار را با علامت + یا - وارد کنید.")
+
+
+@router.callback_query(F.data.startswith("admin:user:"))
+async def admin_user_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    user_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        user = await session.get(User, user_id)
+        if user is None:
+            await callback.message.answer("کاربر یافت نشد.")
+            return
+        services_count = await session.scalar(
+            select(func.count()).select_from(Service).where(Service.user_id == user_id)
+        )
+    text = (
+        f"👤 <code>{user.telegram_id}</code>\n"
+        f"یوزرنیم: {esc(user.username or '—')} | نام: {esc(user.full_name or '—')}\n"
+        f"موجودی: <b>{user.wallet_balance:,} تومان</b> | سرویس‌ها: {services_count or 0}\n"
+        f"وضعیت: {'مسدود' if user.is_blocked else 'فعال'}"
+    )
+    keyboard = markup([
+        [button("رفع مسدودی" if user.is_blocked else "مسدودسازی", f"admin:user:block:{user_id}")],
+        [button("افزایش/کاهش اعتبار", f"admin:user:credit:{user_id}")],
+        back_row("admin:users"),
+    ])
+    await edit_or_answer(callback, text, keyboard)
+
+
+@router.message(CreditForm.amount)
+async def credit_form_amount(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    try:
+        amount = int((message.text or "").strip())
+        if amount == 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("مبلغ باید عدد صحیح غیرصفر باشد.")
+        return
+    await state.update_data(amount=amount)
+    await state.set_state(CreditForm.reason)
+    await message.answer("دلیل این تغییر را بنویسید.")
+
+
+@router.message(CreditForm.reason)
+async def credit_form_reason(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    data = await state.get_data()
+    reason = (message.text or "").strip()
+    if not reason:
+        await message.answer("دلیل نمی‌تواند خالی باشد.")
+        return
+    try:
+        async with SessionLocal() as session:
+            user = await adjust_wallet(session, message.from_user.id, data["user_id"], data["amount"], reason)
+        await state.clear()
+        await message.answer(f"✅ موجودی کاربر <code>{user.telegram_id}</code> به {user.wallet_balance:,} تومان رسید.")
+    except BusinessError as exc:
+        await message.answer(f"❌ {esc(exc)}")
+
+
+@router.callback_query(F.data == "admin:settings")
+async def admin_settings_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        maintenance = await get_setting(session, "maintenance", "false")
+        details = await bank_details(session)
+    text = (
+        "⚙️ <b>تنظیمات</b>\n"
+        f"حالت تعمیرات: {'روشن' if maintenance.lower() == 'true' else 'خاموش'}\n"
+        f"کارت: {esc(details['card'] or 'تنظیم نشده')}\n"
+        f"نام حساب: {esc(details['account'] or 'تنظیم نشده')}"
+    )
+    keyboard = markup([
+        [button("تغییر حالت تعمیرات", "admin:settings:toggle_maintenance")],
+        [button("ویرایش اطلاعات کارت", "admin:settings:edit_bank")],
+        back_row("admin:open"),
+    ])
+    await edit_or_answer(callback, text, keyboard)
+
+
+@router.callback_query(F.data == "admin:settings:toggle_maintenance")
+async def admin_toggle_maintenance_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        current = await get_setting(session, "maintenance", "false")
+        new_value = "false" if current.lower() == "true" else "true"
+        await set_setting(session, "maintenance", new_value)
+        session.add(AuditLog(
+            admin_id=callback.from_user.id,
+            action="toggle_maintenance",
+            details=new_value,
+        ))
+        await session.commit()
+    await callback.answer("حالت تعمیرات تغییر کرد.")
+    await edit_or_answer(callback, f"حالت تعمیرات: {'روشن' if new_value == 'true' else 'خاموش'}", markup([back_row("admin:settings")]))
+
+
+@router.callback_query(F.data == "admin:settings:edit_bank")
+async def admin_edit_bank_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    await state.set_state(SettingsForm.card)
+    await callback.message.answer("شماره کارت جدید را ارسال کنید یا /skip بزنید.")
+
+
+@router.message(SettingsForm.card)
+async def settings_form_card(message: Message, state: FSMContext) -> None:
+    value = (message.text or "").strip()
+    await state.update_data(card=None if value == "/skip" else value)
+    await state.set_state(SettingsForm.account)
+    await message.answer("نام صاحب حساب را ارسال کنید یا /skip بزنید.")
+
+
+@router.message(SettingsForm.account)
+async def settings_form_account(message: Message, state: FSMContext) -> None:
+    value = (message.text or "").strip()
+    await state.update_data(account=None if value == "/skip" else value)
+    await state.set_state(SettingsForm.description)
+    await message.answer("توضیح پرداخت را ارسال کنید یا /skip بزنید.")
+
+
+@router.message(SettingsForm.description)
+async def settings_form_description(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    value = (message.text or "").strip()
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        for key, field in (("bank_card_number", "card"), ("bank_account_name", "account"), ("bank_description", "description")):
+            new_value = value if field == "description" and value != "/skip" else data.get(field)
+            if field == "description" and value == "/skip":
+                new_value = None
+            if new_value is not None:
+                await set_setting(session, key, new_value)
+        session.add(AuditLog(admin_id=message.from_user.id, action="update_bank_details"))
+        await session.commit()
+    await state.clear()
+    await message.answer("✅ اطلاعات پرداخت به‌روز شد.")
+
+
+@router.callback_query(F.data == "admin:audit")
+async def admin_audit_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        result = await session.execute(select(AuditLog).order_by(AuditLog.id.desc()).limit(20))
+        logs = result.scalars().all()
+    if not logs:
+        text = "📋 هنوز فعالیتی ثبت نشده است."
+    else:
+        text = "📋 <b>آخرین فعالیت مدیران</b>\n" + "\n".join(
+            f"#{log.id} | مدیر <code>{log.admin_id}</code> | {esc(log.action)} | {esc(log.target or '')} | {format_datetime(log.created_at)}"
+            for log in logs
+        )
+    await edit_or_answer(callback, text, markup([back_row("admin:open")]))
+
+
+@router.callback_query(F.data == "admin:broadcast:start")
+@router.message(Command("broadcast"))
+async def broadcast_start(event: Message | CallbackQuery, state: FSMContext) -> None:
+    user = event.from_user
+    if not is_admin(user.id):
+        if isinstance(event, CallbackQuery):
+            await event.answer("⛔ دسترسی ندارید.", show_alert=True)
+        else:
+            await event.answer("⛔ دسترسی مدیر ندارید.")
+        return
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+        await event.message.answer("متن پیام همگانی را ارسال کنید یا /cancel بزنید.")
+    else:
+        await event.answer("متن پیام همگانی را ارسال کنید یا /cancel بزنید.")
+    await state.set_state(BroadcastForm.text)
+
+
+@router.message(BroadcastForm.text)
+async def broadcast_text(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("متن پیام خالی است.")
+        return
+    async with SessionLocal() as session:
+        result = await session.execute(select(User.telegram_id))
+        user_ids = list(result.scalars())
+    sent = 0
+    failed = 0
+    for user_id in user_ids:
+        try:
+            await message.bot.send_message(user_id, text)
+            sent += 1
+            await asyncio.sleep(0.05)
+        except TelegramError:
+            failed += 1
+    async with SessionLocal() as session:
+        session.add(AuditLog(
+            admin_id=message.from_user.id,
+            action="broadcast",
+            details=f"sent={sent}; failed={failed}",
+        ))
+        await session.commit()
+    await state.clear()
+    await message.answer(f"ارسال انجام شد. موفق: {sent} | ناموفق: {failed}")
+
+
+async def main() -> None:
+    if not settings.bot_token:
+        raise SystemExit("BOT_TOKEN is missing. Copy .env.example to .env and set it.")
+    if not settings.admin_ids:
+        raise SystemExit("ADMIN_TELEGRAM_IDS is missing. Set at least one Telegram admin ID.")
+    await init_db()
+    bot = Bot(
+        settings.bot_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dispatcher = Dispatcher()
+    dispatcher.include_router(router)
+    logger.info("Starting Telegram bot")
+    await dispatcher.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

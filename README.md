@@ -1,0 +1,154 @@
+# WireGuard Sale Bot
+
+ربات تلگرام برای فروش و مدیریت سرویس‌های WireGuard، با پنل مدیر داخل خود تلگرام.
+
+## وضعیت فعلی (MVP)
+
+این مخزن یک **هستهٔ عملیاتی MVP** است، نه نسخهٔ نهایی همهٔ ۲۹ بخش پرامپت اولیه. موارد پیاده‌شده:
+
+- ربات تلگرام با `aiogram 3` و منوهای Inline Keyboard فارسی
+- ثبت کاربر، محصولات، سفارش‌ها، سرویس‌ها، تراکنش‌ها و لاگ فعالیت مدیر
+- پنل `/admin` داخل تلگرام برای:
+  - ساخت و فعال/غیرفعال کردن محصول
+  - مشاهده و تأیید/رد سفارش و رسید
+  - مشاهده کاربر، مسدود/رفع مسدودی و اصلاح موجودی با دلیل
+  - تنظیم اطلاعات کارت، حالت تعمیرات، پیام همگانی و گزارش فعالیت
+- خرید با کیف پول، تمدید با کیف پول، درخواست کارت-to-کارت و شارژ کیف پول
+- تولید کلید مستقل X25519/WireGuard برای هر سرویس و رمزنگاری Private Key با Fernet
+- ساخت فایل `.conf` سازگار با اپلیکیشن رسمی WireGuard و ارسال آن در تلگرام
+- تخصیص IP host route یکتا (`/32` برای IPv4 و `/128` برای IPv6) از pool
+- Provisioner واقعی برای:
+  - `local`: دستور `wg` روی همان میزبان با interface از پیش ساخته‌شده
+  - `mikrotik`: RouterOS API v7 برای ایجاد/حذف Peer
+- SQLite برای توسعه و PostgreSQL برای Docker Compose
+- کسر اتمیک موجودی و claim اتمیک سفارش برای کاهش ریسک پرداخت تکراری
+- تست‌های خودکار هسته مالی، کلیدها و rollback
+
+## مهم: مواردی که هنوز کامل نشده‌اند
+
+قبل از استفادهٔ تجاری Production این موارد باید تکمیل و آزمون شوند:
+
+1. حسابداری واقعی RX/TX هر Peer و قطع دسترسی هنگام اتمام حجم/اعتبار
+2. اعمال واقعی محدودیت سه اتصال هم‌زمان؛ WireGuard به‌تنهایی چنین شمارشی ندارد
+3. مدیریت چند MikroTik، انتقال کاربر، مانیتورینگ ظرفیت و صف شبکه
+4. درگاه پرداخت آنلاین، reconciliation بانکی و outbox مقاوم در برابر crash
+5. بکاپ رمزنگاری‌شده، بازیابی، مانیتورینگ، امنیت چندسطحی مدیران و گزارش‌های XLSX/CSV
+6. سیستم معرف/نمایندگی، تیکت، آموزش و سایر ماژول‌های بازاریابی
+
+بنابراین فعلاً خرید با `PROVISIONER=none` عمداً مسدود می‌شود؛ هیچ Peer ساختگی یا کانفیگ تقلبی تحویل داده نمی‌شود.
+
+## راه‌اندازی محلی
+
+### ۱. ساخت ربات تلگرام
+
+از `@BotFather` یک ربات بسازید و توکن را دریافت کنید. شناسهٔ عددی تلگرام مدیر را در `ADMIN_TELEGRAM_IDS` قرار دهید (چند ID با کاما جدا شوند).
+
+### ۲. تنظیمات
+
+```bash
+cp .env.example .env
+```
+
+حداقل این مقادیر را پر کنید:
+
+```dotenv
+BOT_TOKEN=your_telegram_bot_token
+ADMIN_TELEGRAM_IDS=123456789
+APP_SECRET_KEY=your_stable_fernet_key
+PROVISIONER=none
+```
+
+برای ساخت کلید Fernet:
+
+```bash
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+`APP_SECRET_KEY` را از دست ندهید؛ بدون آن Private Keyهای ذخیره‌شده قابل رمزگشایی نیستند. مقدار پیش‌فرض محلی براساس توکن ربات ساخته می‌شود، اما برای Production حتماً کلید مستقل و پایدار تنظیم کنید.
+
+### ۳. اجرا با SQLite
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python -m app.bot
+```
+
+سپس ربات را با `/start` باز کنید و مدیر با `/admin` وارد پنل شود.
+
+### ۴. اجرا با Docker و PostgreSQL
+
+```bash
+cp .env.example .env
+# BOT_TOKEN، ADMIN_TELEGRAM_IDS، APP_SECRET_KEY و POSTGRES_PASSWORD را تنظیم کنید
+docker compose up --build -d
+docker compose logs -f bot
+```
+
+ Compose دیتابیس PostgreSQL و volume پایدار می‌سازد. دیتابیس در اولین اجرا با `create_all` ساخته می‌شود؛ برای ارتقای schema در Production از Alembic migration استفاده کنید.
+
+## فعال‌سازی Provisioner
+
+### حالت Local
+
+ابتدا interface WireGuard و کلیدهای سرور را روی میزبان بسازید، سپس:
+
+```dotenv
+PROVISIONER=local
+WIREGUARD_INTERFACE=wg0
+WIREGUARD_ADDRESS_POOL=10.8.0.0/24
+```
+
+ربات Peer را با `wg set` اضافه/حذف می‌کند. ساخته‌نشدن interface یا نبودن `wg` خطای صریح می‌دهد و خرید rollback می‌شود.
+
+### حالت MikroTik
+
+یک WireGuard interface در RouterOS v7 بسازید، کاربر API با دسترسی کافی بسازید و مقادیر زیر را تنظیم کنید:
+
+```dotenv
+PROVISIONER=mikrotik
+MIKROTIK_HOST=192.0.2.10
+MIKROTIK_PORT=8728
+MIKROTIK_USERNAME=api_user
+MIKROTIK_PASSWORD=secret
+MIKROTIK_WIREGUARD_INTERFACE=wireguard1
+MIKROTIK_USE_SSL=false
+```
+
+Endpoint و Public Key سرور را هنگام ساخت محصول در تلگرام وارد کنید. اتصال واقعی MikroTik در این workspace آزمایش نشده است؛ قبل از Production با یک router تست شده در lab بررسی کنید.
+
+## دستورهای تلگرام
+
+| دستور | عملکرد |
+|---|---|
+| `/start` | منوی اصلی |
+| `/buy` | مشاهده و خرید محصول |
+| `/my_services` | سرویس‌های کاربر |
+| `/config SERVICE_REF` | دریافت مجدد فایل کانفیگ |
+| `/renew SERVICE_REF` | تمدید با کیف پول |
+| `/wallet` | موجودی |
+| `/topup AMOUNT` | درخواست شارژ دستی |
+| `/receipt ORDER_ID توضیح` | ارسال رسید |
+| `/admin` | پنل مدیر (فقط IDهای مجاز) |
+| `/broadcast` | پیام همگانی برای مدیر |
+| `/cancel` | لغو فرم جاری |
+
+## تست
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+## انتشار به GitHub
+
+ریپازیتوری مقصد در ابتدای کار خالی بود. پس از بررسی نهایی:
+
+```bash
+git add .
+git commit -m "Add Telegram WireGuard sale bot MVP"
+git push -u origin master
+```
+
+برای push به دسترسی نوشتن GitHub نیاز است. توکن یا رمز عبور را در chat یا فایل `.env` ارسال نکنید؛ از GitHub CLI/credential manager یا اتصال رسمی GitHub استفاده کنید.

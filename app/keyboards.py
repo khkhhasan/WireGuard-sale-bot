@@ -1,0 +1,66 @@
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+
+def button(text: str, callback_data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=callback_data)
+
+
+def markup(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def back_row(callback_data: str = "menu:main") -> list[InlineKeyboardButton]:
+    return [button("↩️ بازگشت", callback_data)]
+
+
+def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [button("🛒 خرید سرویس", "buy:list")],
+        [button("📡 سرویس‌های من", "services:list")],
+        [button("👛 کیف پول من", "wallet:show")],
+        [button("💳 افزایش موجودی", "wallet:topup_help")],
+        [button("📄 دریافت کانفیگ", "services:list")],
+        [button("❓ راهنما", "help:show")],
+    ]
+    if is_admin:
+        rows.append([button("🛠️ پنل مدیریت", "admin:open")])
+    return markup(rows)
+
+
+def admin_menu() -> InlineKeyboardMarkup:
+    return markup([
+        [button("📦 محصولات", "admin:products")],
+        [button("🧾 سفارش‌ها", "admin:orders")],
+        [button("👥 کاربران", "admin:users")],
+        [button("⚙️ تنظیمات", "admin:settings")],
+        [button("📣 پیام همگانی", "admin:broadcast:start")],
+        [button("📋 گزارش فعالیت", "admin:audit")],
+        back_row(),
+    ])
+
+
+def products_keyboard(products, admin: bool = False) -> InlineKeyboardMarkup:
+    prefix = "admin:product:" if admin else "buy:product:"
+    rows = [[button(product.name, f"{prefix}{product.id}")] for product in products]
+    if admin:
+        rows.append([button("➕ افزودن محصول", "admin:add_product")])
+    rows.append(back_row("admin:open" if admin else "menu:main"))
+    return markup(rows)
+
+
+def services_keyboard(services) -> InlineKeyboardMarkup:
+    rows = [[button(service.service_ref, f"service:open:{service.id}")] for service in services]
+    rows.append(back_row())
+    return markup(rows)
+
+
+def orders_keyboard(orders) -> InlineKeyboardMarkup:
+    rows = [[button(f"#{order.id} · {order.status}", f"admin:order:{order.id}")] for order in orders]
+    rows.append(back_row("admin:open"))
+    return markup(rows)
+
+
+def users_keyboard(users) -> InlineKeyboardMarkup:
+    rows = [[button(f"{user.telegram_id} · {user.username or 'بدون یوزرنیم'}", f"admin:user:{user.telegram_id}")] for user in users]
+    rows.append(back_row("admin:open"))
+    return markup(rows)

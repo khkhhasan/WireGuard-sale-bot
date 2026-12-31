@@ -1,0 +1,50 @@
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime configuration loaded from environment variables or .env."""
+
+    bot_token: str = ""
+    admin_telegram_ids: str = ""
+    database_url: str = "sqlite+aiosqlite:///./wireguard_sale.db"
+    app_secret_key: str = ""
+
+    # none = purchases are blocked until a real provisioner is configured.
+    # local = use the wg command on the bot host.
+    # mikrotik = use RouterOS API (RouterOS v7 WireGuard peers).
+    provisioner: str = "none"
+    wireguard_interface: str = "wg0"
+    wireguard_address_pool: str = "10.8.0.0/24"
+    wireguard_dns: str = "1.1.1.1"
+
+    mikrotik_host: str = ""
+    mikrotik_port: int = 8728
+    mikrotik_username: str = ""
+    mikrotik_password: str = ""
+    mikrotik_wireguard_interface: str = "wireguard1"
+    mikrotik_use_ssl: bool = False
+
+    bank_card_number: str = ""
+    bank_account_name: str = ""
+    bank_description: str = ""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @property
+    def admin_ids(self) -> set[int]:
+        result: set[int] = set()
+        for value in self.admin_telegram_ids.replace("؛", ",").split(","):
+            value = value.strip()
+            if value:
+                try:
+                    result.add(int(value))
+                except ValueError:
+                    continue
+        return result
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
