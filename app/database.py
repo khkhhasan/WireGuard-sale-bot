@@ -12,7 +12,7 @@ engine = create_async_engine(settings.database_url, pool_pre_ping=True)
 SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 async def init_db(bind=None) -> None:

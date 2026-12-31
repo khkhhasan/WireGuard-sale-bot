@@ -15,6 +15,8 @@ from .models import (
     Product,
     Service,
     ServiceTrafficState,
+    Ticket,
+    TicketMessage,
     Transaction,
     User,
     utcnow,
@@ -625,3 +627,86 @@ async def set_user_blocked(session: AsyncSession, admin_id: int, user_id: int, b
     ))
     await session.commit()
     return user
+
+
+async def create_ticket(
+    session: AsyncSession,
+    user_id: int,
+    subject: str,
+    body: str,
+) -> Ticket:
+    user = _validate_user(await session.get(User, user_id))
+    subject = subject.strip()
+    body = body.strip()
+    if not subject or not body:
+        raise BusinessError("Subject and message are required.")
+    if len(subject) > 255:
+        raise BusinessError("Subject is too long.")
+    ticket = Ticket(
+        ticket_ref=new_reference("TCK"),
+        user_id=user.telegram_id,
+        subject=subject,
+        status="open",
+    )
+    session.add(ticket)
+    await session.flush()
+    session.add(TicketMessage(
+        ticket_id=ticket.id,
+        sender_id=user.telegram_id,
+        body=body,
+        is_admin=False,
+    ))
+    await session.commit()
+    return ticket
+
+
+async def reply_ticket(
+    session: AsyncSession,
+    ticket_id: int,
+    sender_id: int,
+    body: str,
+    is_admin: bool,
+) -> Ticket:
+    ticket = await session.get(Ticket, ticket_id)
+    if ticket is None:
+        raise BusinessError("Ticket not found.")
+    body = body.strip()
+    if not body:
+        raise BusinessError("Message is required.")
+    if not is_admin:
+        _validate_user(await session.get(User, sender_id))
+        if ticket.user_id != sender_id:
+            raise BusinessError("You do not own this ticket.")
+        if ticket.status == "closed":
+            raise BusinessError("This ticket is closed.")
+    ticket.status = "answered" if is_admin else "open"
+    ticket.updated_at = utcnow()
+    session.add(TicketMessage(
+        ticket_id=ticket.id,
+        sender_id=sender_id,
+        body=body,
+        is_admin=is_admin,
+    ))
+    if is_admin:
+        session.add(AuditLog(
+            admin_id=sender_id,
+            action="reply_ticket",
+            target=ticket.ticket_ref,
+        ))
+    await session.commit()
+    return ticket
+
+
+async def close_ticket(session: AsyncSession, ticket_id: int, admin_id: int) -> Ticket:
+    ticket = await session.get(Ticket, ticket_id)
+    if ticket is None:
+        raise BusinessError("Ticket not found.")
+    ticket.status = "closed"
+    ticket.updated_at = utcnow()
+    session.add(AuditLog(
+        admin_id=admin_id,
+        action="close_ticket",
+        target=ticket.ticket_ref,
+    ))
+    await session.commit()
+    return ticket

@@ -1,3 +1,4 @@
+import json
 import stat
 from datetime import timedelta
 
@@ -15,11 +16,18 @@ from app.models import (
     Service,
     ServiceTrafficState,
     Setting,
+    Ticket,
+    TicketMessage,
     Transaction,
     User,
     utcnow,
 )
-from app.security import encrypt_private_key, generate_wireguard_keypair
+from app.security import (
+    decrypt_secret,
+    encrypt_private_key,
+    encrypt_secret,
+    generate_wireguard_keypair,
+)
 
 
 async def make_factory():
@@ -76,6 +84,14 @@ async def seed_all_tables(factory):
         )
         session.add(service)
         await session.flush()
+        ticket = Ticket(
+            ticket_ref="TCK-BACKUP",
+            user_id=user.telegram_id,
+            subject="Backup ticket",
+            status="open",
+        )
+        session.add(ticket)
+        await session.flush()
         session.add_all([
             ServiceTrafficState(service_id=service.id),
             Transaction(
@@ -85,6 +101,11 @@ async def seed_all_tables(factory):
                 amount_toman=-1000,
             ),
             AuditLog(admin_id=1, action="backup-test"),
+            TicketMessage(
+                ticket_id=ticket.id,
+                sender_id=user.telegram_id,
+                body="ticket body",
+            ),
             Setting(key="bank_description", value="do-not-leak-this-value"),
         ])
         await session.commit()
@@ -109,6 +130,8 @@ async def test_encrypted_backup_round_trip_and_permissions(tmp_path):
             assert (await session.get(User, 42)).username == "backup-user"
             assert (await session.get(Service, 1)).service_ref == "SVC-BACKUP"
             assert (await session.get(Setting, "bank_description")).value == "do-not-leak-this-value"
+            assert (await session.get(Ticket, 1)).ticket_ref == "TCK-BACKUP"
+            assert (await session.get(TicketMessage, 1)).body == "ticket body"
     finally:
         await engine.dispose()
 
@@ -123,5 +146,28 @@ async def test_invalid_backup_does_not_delete_existing_data(tmp_path):
             with pytest.raises(BackupError):
                 await restore_backup(session, invalid)
             assert await session.get(User, 42) is not None
+    finally:
+        await engine.dispose()
+
+
+async def test_legacy_backup_restores_with_empty_ticket_tables(tmp_path):
+    factory, engine = await make_factory()
+    try:
+        await seed_all_tables(factory)
+        current = tmp_path / "current.bin"
+        async with factory() as session:
+            await create_backup(session, current)
+        payload = json.loads(decrypt_secret(current.read_text()))
+        payload["format"] = 1
+        payload["tables"].pop("tickets")
+        payload["tables"].pop("ticket_messages")
+        legacy = tmp_path / "legacy.bin"
+        legacy.write_text(encrypt_secret(json.dumps(payload)), encoding="utf-8")
+
+        async with factory() as session:
+            await restore_backup(session, legacy)
+            assert (await session.get(User, 42)) is not None
+            assert await session.get(Ticket, 1) is None
+            assert await session.get(TicketMessage, 1) is None
     finally:
         await engine.dispose()

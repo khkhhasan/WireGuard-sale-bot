@@ -27,9 +27,21 @@ from .keyboards import (
     orders_keyboard,
     products_keyboard,
     services_keyboard,
+    ticket_detail_keyboard,
+    tickets_keyboard,
     users_keyboard,
 )
-from .models import AuditLog, Order, Product, Service, Setting, User, utcnow
+from .models import (
+    AuditLog,
+    Order,
+    Product,
+    Service,
+    Setting,
+    Ticket,
+    TicketMessage,
+    User,
+    utcnow,
+)
 from .reports import ReportError, build_report
 from .runtime import (
     EDITABLE_RUNTIME_FIELDS,
@@ -45,12 +57,15 @@ from .services import (
     adjust_wallet,
     approve_order,
     automatic_product_defaults,
+    close_ticket,
     create_automatic_product,
     create_card_order,
+    create_ticket,
     create_topup_order,
     get_or_create_user,
     reject_order,
     renew_service,
+    reply_ticket,
     set_user_blocked,
     validate_product_endpoint,
     validate_product_public_key,
@@ -200,6 +215,8 @@ def help_text() -> str:
         "<code>/wallet</code> — موجودی کیف پول\n"
         "<code>/topup AMOUNT</code> — درخواست افزایش موجودی\n"
         "<code>/receipt ORDER_ID توضیح</code> — ارسال رسید\n"
+        "<code>/ticket</code> — ایجاد تیکت پشتیبانی\n"
+        "<code>/tickets</code> — تیکت‌های من\n"
         "<code>/health</code> — وضعیت سامانه (مدیر)\n"
         "<code>/reports</code> — گزارش‌های مدیریتی (مدیر)\n"
         "مدیر می‌تواند از <code>/admin</code> وارد پنل تلگرام شود."
@@ -555,10 +572,245 @@ class BroadcastForm(StatesGroup):
     text = State()
 
 
+class TicketForm(StatesGroup):
+    subject = State()
+    body = State()
+    reply = State()
+
+
 @router.message(Command("cancel"))
 async def cancel_handler(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("عملیات لغو شد.")
+
+
+TICKET_STATUS_LABELS = {
+    "open": "باز",
+    "answered": "پاسخ داده شد",
+    "closed": "بسته",
+}
+
+
+def _ticket_status(status: str) -> str:
+    return TICKET_STATUS_LABELS.get(status, status)
+
+
+async def _get_ticket_detail(ticket_id: int) -> tuple[Ticket | None, list[TicketMessage]]:
+    async with SessionLocal() as session:
+        ticket = await session.get(Ticket, ticket_id)
+        if ticket is None:
+            return None, []
+        result = await session.execute(
+            select(TicketMessage)
+            .where(TicketMessage.ticket_id == ticket_id)
+            .order_by(TicketMessage.id)
+        )
+        return ticket, list(result.scalars())
+
+
+def _ticket_text(ticket: Ticket, messages: list[TicketMessage]) -> str:
+    lines = [
+        f"🎫 <b>{esc(ticket.subject)}</b>",
+        f"شناسه: <code>{esc(ticket.ticket_ref)}</code> | وضعیت: {_ticket_status(ticket.status)}",
+        f"کاربر: <code>{ticket.user_id}</code>",
+        "",
+    ]
+    for message in messages:
+        sender = "مدیر" if message.is_admin else "کاربر"
+        lines.append(
+            f"<b>{sender}:</b> {esc(message.body)}\n"
+            f"<small>{format_datetime(message.created_at)}</small>"
+        )
+    return "\n".join(lines)
+
+
+async def _show_ticket(event: Message | CallbackQuery, ticket: Ticket, messages: list[TicketMessage], admin: bool) -> None:
+    text = _ticket_text(ticket, messages)
+    keyboard = ticket_detail_keyboard(ticket, admin=admin)
+    if isinstance(event, CallbackQuery):
+        await edit_or_answer(event, text, keyboard)
+    else:
+        await event.answer(text, reply_markup=keyboard)
+
+
+@router.message(Command("tickets"))
+@router.callback_query(F.data == "tickets:list")
+async def tickets_list_handler(event: Message | CallbackQuery) -> None:
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Ticket)
+            .where(Ticket.user_id == event.from_user.id)
+            .order_by(Ticket.updated_at.desc())
+            .limit(50)
+        )
+        tickets = list(result.scalars())
+    text = "🎫 تیکت‌های شما" if tickets else "🎫 هنوز تیکتی ثبت نشده است."
+    if isinstance(event, CallbackQuery):
+        await edit_or_answer(event, text, tickets_keyboard(tickets))
+    else:
+        await event.answer(text, reply_markup=tickets_keyboard(tickets))
+
+
+@router.message(Command("ticket"))
+async def ticket_create_command(message: Message, state: FSMContext) -> None:
+    await ensure_user(message.from_user)
+    await state.set_state(TicketForm.subject)
+    await message.answer("موضوع تیکت را ارسال کنید یا /cancel بزنید.")
+
+
+@router.callback_query(F.data == "tickets:new")
+async def ticket_create_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await ensure_user(callback.from_user)
+    await state.set_state(TicketForm.subject)
+    await callback.message.answer("موضوع تیکت را ارسال کنید یا /cancel بزنید.")
+
+
+@router.message(TicketForm.subject)
+async def ticket_subject_handler(message: Message, state: FSMContext) -> None:
+    subject = (message.text or "").strip()
+    if not subject:
+        await message.answer("موضوع نمی‌تواند خالی باشد.")
+        return
+    if len(subject) > 255:
+        await message.answer("موضوع حداکثر ۲۵۵ کاراکتر باشد.")
+        return
+    await state.update_data(subject=subject)
+    await state.set_state(TicketForm.body)
+    await message.answer("متن اولیهٔ تیکت را ارسال کنید.")
+
+
+@router.message(TicketForm.body)
+async def ticket_body_handler(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    body = (message.text or "").strip()
+    if not body:
+        await message.answer("متن تیکت نمی‌تواند خالی باشد.")
+        return
+    try:
+        async with SessionLocal() as session:
+            ticket = await create_ticket(
+                session, message.from_user.id, data["subject"], body
+            )
+    except BusinessError as exc:
+        await message.answer(f"❌ {esc(exc)}")
+        return
+    await state.clear()
+    await message.answer(
+        f"✅ تیکت <code>{esc(ticket.ticket_ref)}</code> ایجاد شد."
+    )
+
+
+@router.callback_query(F.data.startswith("tickets:open:"))
+async def ticket_open_callback(callback: CallbackQuery) -> None:
+    ticket_id = int(callback.data.rsplit(":", 1)[1])
+    ticket, messages = await _get_ticket_detail(ticket_id)
+    if ticket is None or ticket.user_id != callback.from_user.id:
+        await callback.answer("تیکت یافت نشد.", show_alert=True)
+        return
+    await callback.answer()
+    await _show_ticket(callback, ticket, messages, admin=False)
+
+
+@router.callback_query(F.data.startswith("tickets:reply:"))
+@router.callback_query(F.data.startswith("admin:ticket:reply:"))
+async def ticket_reply_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    admin_request = callback.data.startswith("admin:")
+    if admin_request and not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    ticket_id = int(callback.data.rsplit(":", 1)[1])
+    ticket, _ = await _get_ticket_detail(ticket_id)
+    if ticket is None or (not admin_request and ticket.user_id != callback.from_user.id):
+        await callback.answer("تیکت یافت نشد.", show_alert=True)
+        return
+    if not admin_request and ticket.status == "closed":
+        await callback.answer("این تیکت بسته است.", show_alert=True)
+        return
+    await callback.answer()
+    await state.set_state(TicketForm.reply)
+    await state.update_data(ticket_id=ticket.id)
+    await callback.message.answer("متن پاسخ را ارسال کنید.")
+
+
+@router.message(TicketForm.reply)
+async def ticket_reply_message(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    ticket_id = data.get("ticket_id")
+    body = (message.text or "").strip()
+    if not isinstance(ticket_id, int) or not body:
+        await message.answer("تیکت یا متن پاسخ معتبر نیست.")
+        return
+    try:
+        async with SessionLocal() as session:
+            await reply_ticket(
+                session,
+                ticket_id,
+                message.from_user.id,
+                body,
+                is_admin=is_admin(message.from_user.id),
+            )
+    except BusinessError as exc:
+        await message.answer(f"❌ {esc(exc)}")
+        return
+    await state.clear()
+    ticket, messages = await _get_ticket_detail(ticket_id)
+    if ticket is not None:
+        await _show_ticket(message, ticket, messages, admin=is_admin(message.from_user.id))
+    else:
+        await message.answer("✅ پاسخ ثبت شد.")
+
+
+@router.callback_query(F.data == "admin:tickets")
+async def admin_tickets_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Ticket).order_by(Ticket.updated_at.desc()).limit(50)
+        )
+        tickets = list(result.scalars())
+    await edit_or_answer(
+        callback,
+        "🎫 تیکت‌های کاربران" if tickets else "🎫 تیکتی وجود ندارد.",
+        tickets_keyboard(tickets, admin=True),
+    )
+
+
+@router.callback_query(F.data.startswith("admin:ticket:close:"))
+async def admin_ticket_close_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    ticket_id = int(callback.data.rsplit(":", 1)[1])
+    try:
+        async with SessionLocal() as session:
+            await close_ticket(session, ticket_id, callback.from_user.id)
+    except BusinessError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    ticket, messages = await _get_ticket_detail(ticket_id)
+    await callback.answer("تیکت بسته شد.")
+    if ticket is not None:
+        await _show_ticket(callback, ticket, messages, admin=True)
+
+
+@router.callback_query(F.data.startswith("admin:ticket:"))
+async def admin_ticket_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    ticket_id = int(callback.data.rsplit(":", 1)[1])
+    ticket, messages = await _get_ticket_detail(ticket_id)
+    if ticket is None:
+        await callback.answer("تیکت یافت نشد.", show_alert=True)
+        return
+    await callback.answer()
+    await _show_ticket(callback, ticket, messages, admin=True)
 
 
 async def admin_panel(message: Message) -> None:

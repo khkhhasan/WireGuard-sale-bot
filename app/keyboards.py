@@ -20,6 +20,7 @@ def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
         [button("👛 کیف پول من", "wallet:show")],
         [button("💳 افزایش موجودی", "wallet:topup_help")],
         [button("📄 دریافت کانفیگ", "services:list")],
+        [button("🎫 پشتیبانی", "tickets:list")],
         [button("❓ راهنما", "help:show")],
     ]
     if is_admin:
@@ -31,6 +32,7 @@ def admin_menu() -> InlineKeyboardMarkup:
     return markup([
         [button("📦 محصولات", "admin:products")],
         [button("🧾 سفارش‌ها", "admin:orders")],
+        [button("🎫 تیکت‌ها", "admin:tickets")],
         [button("👥 کاربران", "admin:users")],
         [button("⚙️ تنظیمات", "admin:settings")],
         [button("🔄 به‌روزرسانی داده‌ها و راه‌اندازی ربات", "admin:refresh")],
@@ -66,4 +68,28 @@ def orders_keyboard(orders) -> InlineKeyboardMarkup:
 def users_keyboard(users) -> InlineKeyboardMarkup:
     rows = [[button(f"{user.telegram_id} · {user.username or 'بدون یوزرنیم'}", f"admin:user:{user.telegram_id}")] for user in users]
     rows.append(back_row("admin:open"))
+    return markup(rows)
+
+
+def tickets_keyboard(tickets, admin: bool = False) -> InlineKeyboardMarkup:
+    prefix = "admin:ticket:" if admin else "tickets:open:"
+    labels = {"open": "باز", "answered": "پاسخ داده شد", "closed": "بسته"}
+    rows = [
+        [button(f"{ticket.ticket_ref} · {labels.get(ticket.status, ticket.status)}", f"{prefix}{ticket.id}")]
+        for ticket in tickets
+    ]
+    if not admin:
+        rows.append([button("➕ تیکت جدید", "tickets:new")])
+    rows.append(back_row("admin:open" if admin else "menu:main"))
+    return markup(rows)
+
+
+def ticket_detail_keyboard(ticket, admin: bool = False) -> InlineKeyboardMarkup:
+    prefix = "admin:ticket:reply:" if admin else "tickets:reply:"
+    rows = []
+    if admin or ticket.status != "closed":
+        rows.append([button("✏️ پاسخ", f"{prefix}{ticket.id}")])
+    if admin and ticket.status != "closed":
+        rows.append([button("🔒 بستن تیکت", f"admin:ticket:close:{ticket.id}")])
+    rows.append(back_row("admin:tickets" if admin else "tickets:list"))
     return markup(rows)

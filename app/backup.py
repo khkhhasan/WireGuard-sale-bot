@@ -19,6 +19,8 @@ from .models import (
     Service,
     ServiceTrafficState,
     Setting,
+    Ticket,
+    TicketMessage,
     Transaction,
     User,
     utcnow,
@@ -40,8 +42,11 @@ TABLES = (
     Transaction,
     AuditLog,
     Setting,
+    Ticket,
+    TicketMessage,
 )
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+LEGACY_FORMAT_VERSION = 1
 _TYPE_KEY = "__wireguard_backup_type__"
 
 
@@ -126,15 +131,25 @@ async def restore_backup(session: AsyncSession, source: str | Path) -> None:
     try:
         encrypted = Path(source).read_text(encoding="utf-8").strip()
         payload = json.loads(decrypt_secret(encrypted))
-        if payload.get("format") != FORMAT_VERSION:
+        version = payload.get("format")
+        if version not in {LEGACY_FORMAT_VERSION, FORMAT_VERSION}:
             raise ValueError("Unsupported backup format.")
         table_payload = payload.get("tables")
         expected_tables = {model.__tablename__ for model in TABLES}
-        if not isinstance(table_payload, dict) or set(table_payload) != expected_tables:
-            raise ValueError("Backup table set is invalid.")
+        if not isinstance(table_payload, dict):
+            raise TypeError("Backup table set is invalid.")
+        if version == FORMAT_VERSION:
+            if set(table_payload) != expected_tables:
+                raise ValueError("Backup table set is invalid.")
+        else:
+            # Version 1 predates tickets. Missing ticket tables are restored as
+            # empty; all legacy tables must still be present.
+            legacy_tables = expected_tables - {"tickets", "ticket_messages"}
+            if set(table_payload) != legacy_tables:
+                raise ValueError("Legacy backup table set is invalid.")
         decoded: dict[type, list[dict]] = {}
         for model in TABLES:
-            rows = table_payload[model.__tablename__]
+            rows = table_payload.get(model.__tablename__, [])
             if not isinstance(rows, list):
                 raise TypeError("Backup rows are invalid.")
             expected_columns = set(_columns(model))
