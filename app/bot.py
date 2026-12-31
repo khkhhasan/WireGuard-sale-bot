@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import html
 import ipaddress
 import logging
@@ -1770,6 +1771,18 @@ async def runtime_setting_value_handler(message: Message, state: FSMContext) -> 
     await message.answer(f"✅ تنظیم <code>{esc(key)}</code> ذخیره شد.")
 
 
+def make_dispatcher() -> Dispatcher:
+    """Create a dispatcher with an independent router for one polling generation.
+
+    aiogram does not allow the same router to be attached to multiple parents.
+    The module-level router is therefore a registration template, and each
+    restart receives a deep copy instead of reattaching that template.
+    """
+    dispatcher = Dispatcher()
+    dispatcher.include_router(copy.deepcopy(router))
+    return dispatcher
+
+
 async def main() -> None:
     global _supervisor, _traffic_task
     if not settings.bot_token:
@@ -1783,11 +1796,6 @@ async def main() -> None:
             settings.bot_token,
             default=DefaultBotProperties(parse_mode=ParseMode.HTML),
         )
-
-    def make_dispatcher() -> Dispatcher:
-        dispatcher = Dispatcher()
-        dispatcher.include_router(router)
-        return dispatcher
 
     supervisor = BotSupervisor(make_bot, make_dispatcher)
     _supervisor = supervisor

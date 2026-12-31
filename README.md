@@ -152,6 +152,34 @@ docker compose logs --tail=100 bot
 
 اگر سرویس systemd ساخته نشده یا مسیر نصب متفاوت است، مسیر `cd` را با محل واقعی repository جایگزین کنید. به‌روزرسانی کد، آزمون واقعی RouterOS، Telegram، پرداخت آنلاین و سرویس target VPS را جایگزین نمی‌کند.
 
+### به‌روزرسانی tarball/nohup داخل کانتینر
+
+این بخش فقط برای نصب موجود در `/opt/wireguard-sale-bot` است که با tarball و `nohup` اجرا می‌شود. در این حالت `systemctl` و `git pull` را اجرا نکن. ابتدا ربات را با همان PID‌ای که `pgrep -af 'app.bot'` نشان می‌دهد متوقف کن؛ PID 1 کانتینر را stop نکن.
+
+```bash
+cd /opt/wireguard-sale-bot
+STAMP=$(date +%Y%m%d-%H%M%S)
+cp -a .env ".env.backup-$STAMP"
+.venv/bin/python -m app.backup create "/root/wireguard-sale-bot-backup-$STAMP.bin"
+
+# بعد از متوقف‌کردن فقط process ربات:
+curl -fL https://github.com/khkhhasan/WireGuard-sale-bot/archive/refs/heads/master.tar.gz \
+  -o /tmp/wireguard-sale-bot-master.tar.gz
+mkdir -p /tmp/wireguard-sale-bot-update
+tar -xzf /tmp/wireguard-sale-bot-master.tar.gz \
+  -C /tmp/wireguard-sale-bot-update --strip-components=1
+
+# فقط کد و requirements را جایگزین می‌کند؛ .env و دیتابیس را نمی‌نویسد.
+cp -a /tmp/wireguard-sale-bot-update/app/. /opt/wireguard-sale-bot/app/
+cp /tmp/wireguard-sale-bot-update/requirements.txt /opt/wireguard-sale-bot/requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -c "import asyncio; from app.database import init_db; asyncio.run(init_db())"
+nohup .venv/bin/python -m app.bot >> /opt/wireguard-sale-bot/bot.log 2>&1 &
+tail -100 /opt/wireguard-sale-bot/bot.log
+```
+
+فایل `.env` و backup دیتابیس را در chat یا storage عمومی ارسال نکن. اگر `curl` در کانتینر نصب نیست، فایل tarball را با مرورگر دانلود و سپس با `tar` استخراج کن. این دستورها deployment هدف را در workspace اجرا یا تأیید نکرده‌اند.
+
 ## backup و restore رمزنگاری‌شده
 
 قبل از restore، ربات را متوقف کنید. فایل backup شامل اطلاعات تجاری و تنظیمات حساس است، اما کل payload با `APP_SECRET_KEY` و Fernet رمز می‌شود؛ آن را در chat یا storage عمومی ارسال نکنید.
