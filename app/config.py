@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     @property
     def admin_ids(self) -> set[int]:
         result: set[int] = set()
-        for value in self.admin_telegram_ids.replace("؛", ",").split(","):
+        for value in self.admin_telegram_ids.replace("،", ",").replace("؛", ",").split(","):
             value = value.strip()
             if value:
                 try:

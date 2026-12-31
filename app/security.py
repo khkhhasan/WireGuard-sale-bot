@@ -2,7 +2,7 @@ import base64
 import hashlib
 import os
 import secrets
-from datetime import UTC, datetime
+from datetime import datetime
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
+from .compat import UTC
 from .config import get_settings
 
 

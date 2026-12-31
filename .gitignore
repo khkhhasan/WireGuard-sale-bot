@@ -1,4 +1,6 @@
 .env
+.env.backup-*
+.env.installer-tmp
 __pycache__/
 *.py[cod]
 .pytest_cache/

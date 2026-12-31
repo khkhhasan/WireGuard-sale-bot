@@ -1,11 +1,12 @@
 import asyncio
 import ipaddress
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .compat import UTC
 from .config import get_settings
 from .models import AuditLog, Order, Product, Service, Transaction, User, utcnow
 from .security import (
