@@ -3,7 +3,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from app.models import Base, Order, Product, Service, User
+from app.models import Base, Order, Product, Service, Setting, User
+from app.runtime import get_runtime_settings, set_runtime_setting
 from app.security import generate_wireguard_keypair
 from app.services import (
     BusinessError,
@@ -140,3 +141,16 @@ async def test_renewal_extends_expiry_and_debits_wallet(session_factory):
         renewed = await renew_service(session, user_id, service_ref)
         assert renewed.expires_at > old_expiry
         assert (await session.get(User, user_id)).wallet_balance == 80_000
+
+
+@pytest.mark.asyncio
+async def test_runtime_settings_encrypt_and_decrypt_sensitive_values(session_factory):
+    async with session_factory() as session:
+        await set_runtime_setting(session, "mikrotik_password", "secret-password")
+        await set_runtime_setting(session, "provisioner", "mikrotik")
+        await session.commit()
+        stored = await session.get(Setting, "mikrotik_password")
+        assert stored.value != "secret-password"
+        runtime = await get_runtime_settings(session)
+        assert runtime.mikrotik_password == "secret-password"
+        assert runtime.provisioner == "mikrotik"

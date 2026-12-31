@@ -7,8 +7,8 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .compat import UTC
-from .config import get_settings
 from .models import AuditLog, Order, Product, Service, Transaction, User, utcnow
+from .runtime import get_runtime_settings
 from .security import (
     encrypt_private_key,
     generate_wireguard_keypair,
@@ -64,7 +64,8 @@ def _validate_product(product: Product | None) -> Product:
 
 async def _allocate_address(session: AsyncSession) -> str:
     """Allocate a unique client address, reserving the first host as gateway."""
-    network = ipaddress.ip_network(get_settings().wireguard_address_pool, strict=False)
+    runtime_settings = await get_runtime_settings(session)
+    network = ipaddress.ip_network(runtime_settings.wireguard_address_pool, strict=False)
     result = await session.execute(select(Service.address))
     used: set[str] = set()
     for value in result.scalars():

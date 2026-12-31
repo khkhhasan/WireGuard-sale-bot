@@ -42,12 +42,20 @@ def generate_wireguard_keypair() -> tuple[str, str]:
     )
 
 
+def encrypt_secret(value: str) -> str:
+    return _fernet().encrypt(value.encode()).decode()
+
+
+def decrypt_secret(encrypted: str) -> str:
+    return _fernet().decrypt(encrypted.encode()).decode()
+
+
 def encrypt_private_key(private_key: str) -> str:
-    return _fernet().encrypt(private_key.encode()).decode()
+    return encrypt_secret(private_key)
 
 
 def decrypt_private_key(encrypted: str) -> str:
-    return _fernet().decrypt(encrypted.encode()).decode()
+    return decrypt_secret(encrypted)
 
 
 def new_reference(prefix: str) -> str:

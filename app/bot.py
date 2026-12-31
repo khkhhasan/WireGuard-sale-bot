@@ -2,13 +2,14 @@ import asyncio
 import base64
 import binascii
 import html
+import ipaddress
 import logging
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.filters.command import CommandObject
 from aiogram.fsm.context import FSMContext
@@ -29,6 +30,15 @@ from .keyboards import (
     users_keyboard,
 )
 from .models import AuditLog, Order, Product, Service, Setting, User, utcnow
+from .runtime import (
+    EDITABLE_RUNTIME_FIELDS,
+    SENSITIVE_FIELDS,
+    decrypt_setting_value,
+    encrypt_setting_value,
+    get_provisioner_for_session,
+    get_runtime_settings,
+    set_runtime_setting,
+)
 from .services import (
     BusinessError,
     adjust_wallet,
@@ -41,7 +51,7 @@ from .services import (
     set_user_blocked,
     wallet_purchase,
 )
-from .wireguard import ProvisioningError, build_config, get_provisioner
+from .wireguard import ProvisioningError, build_config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -81,16 +91,17 @@ async def ensure_user(telegram_user) -> User:
 
 async def get_setting(session, key: str, default: str = "") -> str:
     item = await session.get(Setting, key)
-    return item.value if item else default
+    return decrypt_setting_value(key, item.value) if item else default
 
 
 async def set_setting(session, key: str, value: str) -> None:
+    stored_value = encrypt_setting_value(key, value)
     item = await session.get(Setting, key)
     if item is None:
-        item = Setting(key=key, value=value)
+        item = Setting(key=key, value=stored_value)
         session.add(item)
     else:
-        item.value = value
+        item.value = stored_value
 
 
 async def bank_details(session) -> dict[str, str]:
@@ -241,7 +252,8 @@ async def wallet_buy_callback(callback: CallbackQuery) -> None:
     try:
         await ensure_user(callback.from_user)
         async with SessionLocal() as session:
-            service = await wallet_purchase(session, callback.from_user.id, product_id, get_provisioner())
+            provisioner = await get_provisioner_for_session(session)
+            service = await wallet_purchase(session, callback.from_user.id, product_id, provisioner)
         config = build_config(service)
         await callback.message.answer(
             f"✅ خرید موفق شد.\nشناسه سرویس: <code>{esc(service.service_ref)}</code>\n"
@@ -525,6 +537,10 @@ class SettingsForm(StatesGroup):
     description = State()
 
 
+class RuntimeSettingForm(StatesGroup):
+    value = State()
+
+
 class BroadcastForm(StatesGroup):
     text = State()
 
@@ -730,6 +746,7 @@ async def product_form_server_key(message: Message, state: FSMContext) -> None:
         return
     data = await state.get_data()
     async with SessionLocal() as session:
+        runtime_settings = await get_runtime_settings(session)
         product = Product(
             name=data["name"],
             description=data.get("description"),
@@ -739,7 +756,7 @@ async def product_form_server_key(message: Message, state: FSMContext) -> None:
             endpoint=data["endpoint"],
             server_public_key=value,
             allowed_ips="0.0.0.0/0, ::/0",
-            dns=settings.wireguard_dns,
+            dns=runtime_settings.wireguard_dns,
             is_active=True,
         )
         session.add(product)
@@ -798,7 +815,8 @@ async def admin_order_approve_callback(callback: CallbackQuery) -> None:
     config = None
     try:
         async with SessionLocal() as session:
-            order = await approve_order(session, order_id, callback.from_user.id, get_provisioner())
+            provisioner = await get_provisioner_for_session(session)
+            order = await approve_order(session, order_id, callback.from_user.id, provisioner)
             if order.kind == "purchase":
                 result = await session.execute(select(Service).where(Service.order_id == order.id))
                 service = result.scalar_one_or_none()
@@ -1012,13 +1030,18 @@ async def admin_settings_callback(callback: CallbackQuery) -> None:
     async with SessionLocal() as session:
         maintenance = await get_setting(session, "maintenance", "false")
         details = await bank_details(session)
+        runtime = await get_runtime_settings(session)
+    card_status = "ثبت شده" if details["card"] else "تنظیم نشده"
     text = (
         "⚙️ <b>تنظیمات</b>\n"
+        f"Provisioning: <code>{esc(runtime.provisioner)}</code>\n"
         f"حالت تعمیرات: {'روشن' if maintenance.lower() == 'true' else 'خاموش'}\n"
-        f"کارت: {esc(details['card'] or 'تنظیم نشده')}\n"
+        f"کارت: {card_status}\n"
         f"نام حساب: {esc(details['account'] or 'تنظیم نشده')}"
     )
     keyboard = markup([
+        [button("🌐 شبکه و WireGuard", "admin:settings:network")],
+        [button("📡 تنظیمات MikroTik", "admin:settings:mikrotik")],
         [button("تغییر حالت تعمیرات", "admin:settings:toggle_maintenance")],
         [button("ویرایش اطلاعات کارت", "admin:settings:edit_bank")],
         back_row("admin:open"),
@@ -1147,7 +1170,7 @@ async def broadcast_text(message: Message, state: FSMContext) -> None:
             await message.bot.send_message(user_id, text)
             sent += 1
             await asyncio.sleep(0.05)
-        except TelegramError:
+        except TelegramAPIError:
             failed += 1
     async with SessionLocal() as session:
         session.add(AuditLog(
@@ -1158,6 +1181,222 @@ async def broadcast_text(message: Message, state: FSMContext) -> None:
         await session.commit()
     await state.clear()
     await message.answer(f"ارسال انجام شد. موفق: {sent} | ناموفق: {failed}")
+
+
+# ---------------------------------------------------------------------------
+# Runtime settings editor (network, MikroTik and payment settings)
+# ---------------------------------------------------------------------------
+
+
+def display_setting_value(key: str, value) -> str:
+    if key in SENSITIVE_FIELDS:
+        return "••••••" if value else "—"
+    return str(value) if value not in (None, "") else "—"
+
+
+@router.callback_query(F.data == "admin:settings:network")
+async def admin_network_settings_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        runtime = await get_runtime_settings(session)
+    text = (
+        "🌐 <b>شبکه و WireGuard</b>\n"
+        f"Provisioner: <code>{esc(runtime.provisioner)}</code>\n"
+        f"Interface: <code>{esc(runtime.wireguard_interface)}</code>\n"
+        f"Address pool: <code>{esc(runtime.wireguard_address_pool)}</code>\n"
+        f"DNS: <code>{esc(runtime.wireguard_dns)}</code>"
+    )
+    keyboard = markup([
+        [button("تغییر Provisioner", "admin:settings:provisioner")],
+        [
+            button("WireGuard interface", "admin:settings:edit:wireguard_interface"),
+            button("DNS", "admin:settings:edit:wireguard_dns"),
+        ],
+        [button("Address pool", "admin:settings:edit:wireguard_address_pool")],
+        back_row("admin:settings"),
+    ])
+    await edit_or_answer(callback, text, keyboard)
+
+
+@router.callback_query(F.data == "admin:settings:mikrotik")
+async def admin_mikrotik_settings_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        runtime = await get_runtime_settings(session)
+    text = (
+        "📡 <b>تنظیمات MikroTik</b>\n"
+        f"Host: <code>{esc(runtime.mikrotik_host or '—')}</code>\n"
+        f"Port: <code>{runtime.mikrotik_port}</code>\n"
+        f"Username: <code>{esc(runtime.mikrotik_username or '—')}</code>\n"
+        f"Password: {'••••••' if runtime.mikrotik_password else '—'}\n"
+        f"WireGuard interface: <code>{esc(runtime.mikrotik_wireguard_interface)}</code>\n"
+        f"SSL: {'روشن' if runtime.mikrotik_use_ssl else 'خاموش'}"
+    )
+    keyboard = markup([
+        [
+            button("Host", "admin:settings:edit:mikrotik_host"),
+            button("Port", "admin:settings:edit:mikrotik_port"),
+        ],
+        [
+            button("Username", "admin:settings:edit:mikrotik_username"),
+            button("Password", "admin:settings:edit:mikrotik_password"),
+        ],
+        [button("WireGuard interface", "admin:settings:edit:mikrotik_wireguard_interface")],
+        [button("تغییر SSL", "admin:settings:toggle_mikrotik_ssl")],
+        back_row("admin:settings"),
+    ])
+    await edit_or_answer(callback, text, keyboard)
+
+
+@router.callback_query(F.data == "admin:settings:provisioner")
+async def admin_provisioner_settings_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        runtime = await get_runtime_settings(session)
+    text = f"Provisioner فعلی: <code>{esc(runtime.provisioner)}</code>\nیک حالت را انتخاب کن:"
+    keyboard = markup([
+        [button("none — غیرفعال برای شروع", "admin:settings:set_provisioner:none")],
+        [button("local — wg روی همین میزبان", "admin:settings:set_provisioner:local")],
+        [button("mikrotik — RouterOS API", "admin:settings:set_provisioner:mikrotik")],
+        back_row("admin:settings:network"),
+    ])
+    await edit_or_answer(callback, text, keyboard)
+
+
+@router.callback_query(F.data.startswith("admin:settings:set_provisioner:"))
+async def admin_set_provisioner_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    kind = callback.data.rsplit(":", 1)[1]
+    if kind not in {"none", "local", "mikrotik"}:
+        await callback.answer("حالت معتبر نیست.", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        await set_runtime_setting(session, "provisioner", kind)
+        session.add(AuditLog(
+            admin_id=callback.from_user.id,
+            action="set_provisioner",
+            target=kind,
+        ))
+        await session.commit()
+    await callback.answer("Provisioner ذخیره شد.")
+    await edit_or_answer(
+        callback,
+        f"Provisioner به <code>{esc(kind)}</code> تغییر کرد.",
+        markup([back_row("admin:settings:network")]),
+    )
+
+
+@router.callback_query(F.data == "admin:settings:toggle_mikrotik_ssl")
+async def admin_toggle_mikrotik_ssl_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        runtime = await get_runtime_settings(session)
+        new_value = not runtime.mikrotik_use_ssl
+        await set_runtime_setting(session, "mikrotik_use_ssl", str(new_value).lower())
+        session.add(AuditLog(
+            admin_id=callback.from_user.id,
+            action="toggle_mikrotik_ssl",
+            details=str(new_value),
+        ))
+        await session.commit()
+    await callback.answer("SSL تغییر کرد.")
+    await edit_or_answer(
+        callback,
+        f"اتصال MikroTik با SSL: {'روشن' if new_value else 'خاموش'}",
+        markup([back_row("admin:settings:mikrotik")]),
+    )
+
+
+@router.callback_query(F.data.startswith("admin:settings:edit:"))
+async def admin_edit_runtime_setting_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    key = callback.data.rsplit(":", 1)[1]
+    if key not in EDITABLE_RUNTIME_FIELDS:
+        await callback.answer("این تنظیم قابل ویرایش نیست.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        runtime = await get_runtime_settings(session)
+    current = display_setting_value(key, getattr(runtime, key))
+    await state.set_state(RuntimeSettingForm.value)
+    await state.update_data(key=key)
+    await callback.message.answer(
+        f"تنظیم <code>{esc(key)}</code>\n"
+        f"مقدار فعلی: <code>{esc(current)}</code>\n"
+        "مقدار جدید را بفرست. برای نگه‌داشتن مقدار فعلی /keep و برای خالی کردن /clear بزن."
+    )
+
+
+@router.message(RuntimeSettingForm.value)
+async def runtime_setting_value_handler(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    data = await state.get_data()
+    key = data.get("key")
+    if key not in EDITABLE_RUNTIME_FIELDS:
+        await state.clear()
+        await message.answer("تنظیم نامعتبر است.")
+        return
+    value = (message.text or "").strip()
+    if value == "/keep":
+        await state.clear()
+        await message.answer("بدون تغییر باقی ماند.")
+        return
+    if value == "/clear":
+        value = ""
+    elif not value:
+        await message.answer("مقدار را متنی بفرست یا /keep یا /clear بزن.")
+        return
+    required_values = {
+        "mikrotik_port",
+        "wireguard_interface",
+        "wireguard_address_pool",
+        "wireguard_dns",
+        "mikrotik_wireguard_interface",
+    }
+    if not value and key in required_values:
+        await message.answer("این مقدار نمی‌تواند خالی باشد.")
+        return
+    try:
+        if key == "mikrotik_port" and value:
+            port = int(value)
+            if not 1 <= port <= 65535:
+                raise ValueError
+        if key == "wireguard_address_pool" and value:
+            ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        await message.answer("مقدار واردشده معتبر نیست؛ دوباره تلاش کن.")
+        return
+    try:
+        async with SessionLocal() as session:
+            await set_runtime_setting(session, key, value)
+            session.add(AuditLog(
+                admin_id=message.from_user.id,
+                action="update_runtime_setting",
+                target=key,
+            ))
+            await session.commit()
+    except ValueError as exc:
+        await message.answer(f"❌ {esc(exc)}")
+        return
+    await state.clear()
+    await message.answer(f"✅ تنظیم <code>{esc(key)}</code> ذخیره شد.")
 
 
 async def main() -> None:

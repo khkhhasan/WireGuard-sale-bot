@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive installer for a normal Ubuntu VPS or an Ubuntu container."""
+"""Install the bot with only Telegram bot token and admin ID prompts."""
 
 from __future__ import annotations
 
@@ -36,7 +36,8 @@ def ask(
 ) -> str:
     while True:
         if secret:
-            value = getpass.getpass(f"{label}: ")
+            suffix = " [Enter to keep current value]" if default else ""
+            value = getpass.getpass(f"{label}{suffix}: ")
         else:
             suffix = f" [{default}]" if default else ""
             value = input(f"{label}{suffix}: ").strip()
@@ -52,25 +53,6 @@ def ask(
                 print(f"مقدار معتبر نیست: {exc}")
                 continue
         return value
-
-
-def choose(label: str, choices: dict[str, str], default: str = "1") -> str:
-    print(f"\n{label}")
-    for key, text in choices.items():
-        print(f"  {key}) {text}")
-    while True:
-        value = input(f"انتخاب [{default}]: ").strip() or default
-        if value in choices:
-            return value
-        print("عدد یکی از گزینه‌ها را وارد کن.")
-
-
-def confirm(label: str, default: bool = False) -> bool:
-    suffix = "[Y/n]" if default else "[y/N]"
-    value = input(f"{label} {suffix}: ").strip().lower()
-    if not value:
-        return default
-    return value in {"y", "yes", "بله"}
 
 
 def parse_admin_ids(value: str) -> str:
@@ -135,9 +117,30 @@ def env_value(value) -> str:
     value = str(value)
     if "\n" in value or "\r" in value:
         raise InstallerError("مقادیر .env نمی‌توانند newline داشته باشند.")
-    # JSON double quotes are understood by python-dotenv and preserve spaces,
-    # quotes, and other special characters without printing the secret.
     return json.dumps(value, ensure_ascii=False)
+
+
+def read_env_file() -> dict[str, str]:
+    """Read existing values without printing any of them."""
+    if not ENV_FILE.exists():
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        key = key.strip()
+        raw_value = raw_value.strip()
+        if raw_value.startswith('"'):
+            try:
+                raw_value = json.loads(raw_value)
+            except json.JSONDecodeError:
+                raw_value = raw_value.strip('"')
+        elif raw_value.startswith("'") and raw_value.endswith("'"):
+            raw_value = raw_value[1:-1]
+        values[key] = raw_value
+    return values
 
 
 def write_env(values: dict[str, str]) -> None:
@@ -186,7 +189,14 @@ def init_database() -> None:
 
 
 def systemd_available() -> bool:
-    return shutil.which("systemctl") is not None and Path("/run/systemd/system").exists()
+    if not shutil.which("systemctl") or not Path("/run/systemd/system").exists():
+        return False
+    try:
+        init_name = Path("/proc/1/comm").read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    # A container may contain systemctl but run sleep/custom init as PID 1.
+    return init_name in {"systemd", "init"}
 
 
 def privileged_command(args: list[str]) -> list[str]:
@@ -199,12 +209,8 @@ def privileged_command(args: list[str]) -> list[str]:
 
 def install_systemd_service(provisioner: str) -> None:
     if not systemd_available():
-        print("systemd در دسترس نیست؛ سرویس systemd ساخته نمی‌شود.")
         return
-    if not confirm("سرویس systemd نصب و اجرا شود؟", default=True):
-        return
-    default_user = getpass.getuser()
-    service_user = ask("کاربر اجرای سرویس", default_user, validator=parse_user)
+    service_user = getpass.getuser()
     group = grp.getgrgid(pwd.getpwnam(service_user).pw_gid).gr_name
     unit = f"""[Unit]
 Description=WireGuard Sale Telegram Bot
@@ -244,127 +250,78 @@ WantedBy=multi-user.target
     print("سرویس systemd فعال شد.")
 
 
-def prompt_configuration() -> tuple[str, dict[str, str]]:
-    detected_mode = "1" if systemd_available() else "2"
-    mode = choose(
-        "حالت نصب",
-        {
-            "1": "Ubuntu VPS معمولی با systemd",
-            "2": "Ubuntu داخل کانتینر MikroTik (foreground، بدون systemd)",
-        },
-        default=detected_mode,
+def prompt_basic_configuration(existing: dict[str, str]) -> dict[str, str]:
+    """Ask only for the Telegram bot token and administrator Telegram IDs."""
+    bot_token = ask(
+        "Telegram BOT_TOKEN",
+        default=existing.get("BOT_TOKEN", ""),
+        secret=True,
+        required=True,
     )
-
-    database = choose(
-        "دیتابیس",
-        {
-            "1": "SQLite (پیشنهادی برای container و تست)",
-            "2": "PostgreSQL خارجی",
-        },
-        default="1",
-    )
-    if database == "2":
-        database_url = ask(
-            "PostgreSQL SQLAlchemy URL (رمز در ورودی مخفی می‌ماند)",
-            secret=True,
-            required=True,
-            validator=parse_postgres_url,
-        )
-    else:
-        database_url = "sqlite+aiosqlite:///./wireguard_sale.db"
-
-    bot_token = ask("Telegram BOT_TOKEN", secret=True, required=True)
     admin_ids = ask(
         "ADMIN_TELEGRAM_IDS (با کاما جدا کنید)",
+        default=existing.get("ADMIN_TELEGRAM_IDS", ""),
         required=True,
         validator=parse_admin_ids,
     )
-    secret_method = choose(
-        "APP_SECRET_KEY",
-        {"1": "تولید خودکار یک کلید امن", "2": "ورود دستی کلید"},
-    )
-    if secret_method == "1":
-        app_secret = new_fernet_key()
-        print("کلید امنیتی به‌طور خودکار تولید شد و در .env ذخیره می‌شود.")
-    else:
-        app_secret = ask(
-            "APP_SECRET_KEY (Fernet key)",
-            secret=True,
-            required=True,
-            validator=parse_fernet_key,
-        )
-
-    provisioner = choose(
-        "Provisioning شبکه",
-        {
-            "1": "none — فعلاً خرید مسدود باشد (امن برای شروع)",
-            "2": "local — دستور wg روی همین میزبان",
-            "3": "mikrotik — RouterOS API",
-        },
-        default="1",
-    )
-    provisioner_name = {"1": "none", "2": "local", "3": "mikrotik"}[provisioner]
-    interface = ask("WireGuard interface (برای local)", "wg0")
-    address_pool = ask(
-        "WireGuard address pool",
-        "10.8.0.0/24",
-        validator=parse_address_pool,
-    )
-    dns = ask("WireGuard DNS", "1.1.1.1")
-
-    mikrotik_host = ""
-    mikrotik_port = "8728"
-    mikrotik_username = ""
-    mikrotik_password = ""
-    mikrotik_interface = "wireguard1"
-    mikrotik_ssl = "false"
-    if provisioner_name == "mikrotik":
-        mikrotik_host = ask("MikroTik host", required=True)
-        mikrotik_port = ask("MikroTik API port", "8728", validator=parse_port)
-        mikrotik_username = ask("MikroTik API username", required=True)
-        mikrotik_password = ask("MikroTik API password", secret=True)
-        mikrotik_interface = ask("MikroTik WireGuard interface", "wireguard1")
-        mikrotik_ssl = "true" if confirm("اتصال MikroTik با SSL؟", default=False) else "false"
-
-    bank_card = ask("BANK_CARD_NUMBER (اختیاری)", secret=True)
-    bank_account = ask("BANK_ACCOUNT_NAME (اختیاری)", "")
-    bank_description = ask("BANK_DESCRIPTION (اختیاری)", "")
-
-    values = {
-        "BOT_TOKEN": bot_token,
-        "ADMIN_TELEGRAM_IDS": admin_ids,
-        "DATABASE_URL": database_url,
-        "APP_SECRET_KEY": app_secret,
-        "PROVISIONER": provisioner_name,
-        "WIREGUARD_INTERFACE": interface,
-        "WIREGUARD_ADDRESS_POOL": address_pool,
-        "WIREGUARD_DNS": dns,
-        "MIKROTIK_HOST": mikrotik_host,
-        "MIKROTIK_PORT": mikrotik_port,
-        "MIKROTIK_USERNAME": mikrotik_username,
-        "MIKROTIK_PASSWORD": mikrotik_password,
-        "MIKROTIK_WIREGUARD_INTERFACE": mikrotik_interface,
-        "MIKROTIK_USE_SSL": mikrotik_ssl,
-        "BANK_CARD_NUMBER": bank_card,
-        "BANK_ACCOUNT_NAME": bank_account,
-        "BANK_DESCRIPTION": bank_description,
+    defaults = {
+        "BOT_TOKEN": "",
+        "ADMIN_TELEGRAM_IDS": "",
+        "DATABASE_URL": "sqlite+aiosqlite:///./wireguard_sale.db",
+        "APP_SECRET_KEY": "",
+        "PROVISIONER": "none",
+        "WIREGUARD_INTERFACE": "wg0",
+        "WIREGUARD_ADDRESS_POOL": "10.8.0.0/24",
+        "WIREGUARD_DNS": "1.1.1.1",
+        "MIKROTIK_HOST": "",
+        "MIKROTIK_PORT": "8728",
+        "MIKROTIK_USERNAME": "",
+        "MIKROTIK_PASSWORD": "",
+        "MIKROTIK_WIREGUARD_INTERFACE": "wireguard1",
+        "MIKROTIK_USE_SSL": "false",
+        "BANK_CARD_NUMBER": "",
+        "BANK_ACCOUNT_NAME": "",
+        "BANK_DESCRIPTION": "",
+        "POSTGRES_PASSWORD": "change_me",
+        "POSTGRES_DB": "wireguard_sale",
     }
-    return mode, values
+    values = {**defaults, **existing}
+    values["BOT_TOKEN"] = bot_token
+    values["ADMIN_TELEGRAM_IDS"] = admin_ids
+    if not values.get("DATABASE_URL"):
+        values["DATABASE_URL"] = defaults["DATABASE_URL"]
+    if not values.get("PROVISIONER"):
+        values["PROVISIONER"] = "none"
+    if not values.get("APP_SECRET_KEY"):
+        values["APP_SECRET_KEY"] = new_fernet_key()
+    else:
+        try:
+            parse_fernet_key(values["APP_SECRET_KEY"])
+        except ValueError as exc:
+            raise InstallerError("APP_SECRET_KEY موجود در .env معتبر نیست.") from exc
+    return values
 
 
 def main() -> None:
     if sys.version_info < (3, 10):  # noqa: UP036 - explicit runtime requirement
         raise InstallerError("Python 3.10 یا جدیدتر لازم است.")
-    print("نصب‌کنندهٔ تعاملی WireGuard Sale Bot")
-    if ENV_FILE.exists() and not confirm("فایل .env موجود است؛ آن را جایگزین کنم؟", default=False):
-        print("لغو شد؛ هیچ تغییری انجام نشد.")
-        return
-    mode, values = prompt_configuration()
+    print("نصب‌کنندهٔ WireGuard Sale Bot")
+    print("فقط توکن ربات و شناسهٔ مدیر تلگرام پرسیده می‌شود.")
+    existing = read_env_file()
+    if existing:
+        print("تنظیمات موجود حفظ می‌شوند؛ بقیهٔ تنظیمات از پنل تلگرام editable هستند.")
+    values = prompt_basic_configuration(existing)
     write_env(values)
     ensure_venv()
     init_database()
-    if mode == "1":
-        install_systemd_service(values["PROVISIONER"])
+    if systemd_available():
+        try:
+            install_systemd_service(values["PROVISIONER"])
+        except (InstallerError, OSError, subprocess.CalledProcessError) as exc:
+            print(f"هشدار: سرویس systemd خودکار ساخته نشد: {exc}")
+            print("می‌توانی ربات را به‌صورت دستی اجرا کنی:")
+            print(f"  cd {ROOT}")
+            print(f"  {VENV_PYTHON} -m app.bot")
     else:
         print("\nنصب container کامل شد. برای اجرا از foreground:")
         print(f"  cd {ROOT}")
