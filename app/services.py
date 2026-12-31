@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import binascii
 import ipaddress
 import logging
 from datetime import datetime, timedelta
@@ -7,7 +9,16 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .compat import UTC
-from .models import AuditLog, Order, Product, Service, Transaction, User, utcnow
+from .models import (
+    AuditLog,
+    Order,
+    Product,
+    Service,
+    ServiceTrafficState,
+    Transaction,
+    User,
+    utcnow,
+)
 from .runtime import get_runtime_settings
 from .security import (
     encrypt_private_key,
@@ -15,7 +26,7 @@ from .security import (
     new_reference,
     new_username,
 )
-from .wireguard import PeerSpec, Provisioner
+from .wireguard import PeerSpec, Provisioner, get_provisioner
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +70,138 @@ def _validate_product(product: Product | None) -> Product:
         raise BusinessError("This product is not available.")
     if product.price_toman < 0 or product.days <= 0:
         raise BusinessError("Product configuration is invalid.")
+    return product
+
+
+def validate_product_endpoint(value: str) -> str:
+    """Validate the host:port form used by WireGuard client configs."""
+    value = value.strip()
+    if not value or ":" not in value:
+        raise ValueError("Endpoint must use host:port format.")
+    host, port_text = value.rsplit(":", 1)
+    if not host or "://" in host:
+        raise ValueError("Endpoint must include a valid host.")
+    if host.count(":") > 1 and not host.startswith("["):
+        raise ValueError("IPv6 endpoints must use [address]:port format.")
+    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+        raise ValueError("Endpoint port must be between 1 and 65535.")
+    return value
+
+
+def validate_product_public_key(value: str) -> str:
+    value = value.strip()
+    try:
+        if len(base64.b64decode(value, validate=True)) != 32:
+            raise ValueError
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("Invalid WireGuard public key.") from exc
+    return value
+
+
+async def _discover_mikrotik_server(runtime):
+    if runtime.provisioner.lower() != "mikrotik":
+        return None
+    try:
+        provisioner = get_provisioner(runtime)
+        if not hasattr(provisioner, "read_server_spec"):
+            return None
+        return await asyncio.to_thread(provisioner.read_server_spec)
+    except Exception as exc:
+        logger.warning(
+            "MikroTik server discovery failed (%s)", type(exc).__name__
+        )
+        raise BusinessError(
+            "دریافت Endpoint و Public Key از MikroTik ناموفق بود؛ تنظیمات شبکه را بررسی کنید."
+        ) from exc
+
+
+async def automatic_product_defaults(session: AsyncSession) -> dict[str, object]:
+    """Resolve non-form product fields without asking the administrator.
+
+    Explicit network defaults win. If they are not configured, the most recent
+    product is used as a template. A partial explicit override or a first
+    product without a template can be completed from MikroTik discovery; an
+    explicit public endpoint may intentionally override the API host.
+    """
+    runtime = await get_runtime_settings(session)
+    latest = await session.scalar(select(Product).order_by(Product.id.desc()).limit(1))
+
+    if runtime.default_product_price is not None:
+        price = runtime.default_product_price
+    elif latest is not None:
+        price = latest.price_toman
+    else:
+        price = 0
+
+    endpoint = runtime.wireguard_endpoint
+    server_key = runtime.wireguard_server_public_key
+    if not endpoint and not server_key and latest is not None:
+        # Reuse a known-good server template when no explicit override exists.
+        endpoint = latest.endpoint
+        server_key = latest.server_public_key
+    elif not endpoint or not server_key:
+        # A partial explicit override, or a first product with no template, can
+        # be completed from the configured MikroTik interface. Never mix two
+        # unrelated server templates silently.
+        discovered = await _discover_mikrotik_server(runtime)
+        if discovered is not None:
+            endpoint = endpoint or discovered.endpoint
+            server_key = server_key or discovered.public_key
+    if not endpoint or not server_key:
+        raise BusinessError(
+            "برای محصول اتوماتیک، Endpoint و Public Key را در تنظیمات شبکه وارد کنید "
+            "یا MikroTik را پیکربندی کنید."
+        )
+
+    try:
+        endpoint = validate_product_endpoint(endpoint)
+        server_key = validate_product_public_key(server_key)
+    except ValueError as exc:
+        raise BusinessError(f"تنظیمات سرور محصول معتبر نیست: {exc}") from exc
+    if price < 0:
+        raise BusinessError("قیمت پیش‌فرض محصول نمی‌تواند منفی باشد.")
+    return {
+        "price_toman": price,
+        "endpoint": endpoint,
+        "server_public_key": server_key,
+        "dns": runtime.wireguard_dns,
+    }
+
+
+async def create_automatic_product(
+    session: AsyncSession,
+    admin_id: int,
+    days: int,
+    traffic_mb: int,
+) -> Product:
+    """Create a product using only duration and traffic from the Telegram form."""
+    if days <= 0:
+        raise BusinessError("مدت اعتبار باید عدد صحیح مثبت باشد.")
+    if traffic_mb < 0:
+        raise BusinessError("حجم نمی‌تواند منفی باشد.")
+    defaults = await automatic_product_defaults(session)
+    traffic_label = "نامحدود" if traffic_mb == 0 else f"{traffic_mb:,} مگابایت"
+    product = Product(
+        name=f"WireGuard · {days} روز",
+        description=f"سرویس خودکار WireGuard\nمدت: {days} روز\nحجم: {traffic_label}",
+        price_toman=defaults["price_toman"],
+        days=days,
+        traffic_mb=traffic_mb,
+        endpoint=defaults["endpoint"],
+        server_public_key=defaults["server_public_key"],
+        allowed_ips="0.0.0.0/0, ::/0",
+        dns=defaults["dns"],
+        is_active=True,
+    )
+    session.add(product)
+    await session.flush()
+    session.add(AuditLog(
+        admin_id=admin_id,
+        action="create_product_automatic",
+        target=str(product.id),
+        details=f"days={days}; traffic_mb={traffic_mb}",
+    ))
+    await session.commit()
     return product
 
 
@@ -112,6 +255,18 @@ def _peer(service: Service) -> PeerSpec:
         address=service.address,
         service_ref=service.service_ref,
     )
+
+
+def _initialize_traffic_state(session: AsyncSession, service: Service) -> None:
+    """Start at zero for a newly provisioned peer, before its first poll."""
+    session.add(ServiceTrafficState(
+        service_id=service.id,
+        baseline_rx=0,
+        baseline_tx=0,
+        last_rx=0,
+        last_tx=0,
+        last_sync_at=utcnow(),
+    ))
 
 
 async def _rollback_and_revoke(session: AsyncSession, provisioner: Provisioner, peer: PeerSpec | None, provisioned: bool) -> None:
@@ -201,6 +356,7 @@ async def wallet_purchase(
         service = await _new_service(session, user, product, order)
         session.add(service)
         await session.flush()
+        _initialize_traffic_state(session, service)
         peer = _peer(service)
         await asyncio.to_thread(provisioner.provision, peer)
         provisioned = True
@@ -269,6 +425,7 @@ async def approve_order(
             service = await _new_service(session, user, product, order)
             session.add(service)
             await session.flush()
+            _initialize_traffic_state(session, service)
             peer = _peer(service)
             await asyncio.to_thread(provisioner.provision, peer)
             provisioned = True
@@ -327,15 +484,59 @@ async def reject_order(session: AsyncSession, order_id: int, admin_id: int, note
         raise
 
 
-async def renew_service(session: AsyncSession, user_id: int, service_ref: str) -> Service:
+async def _reset_traffic_accounting(
+    session: AsyncSession,
+    service: Service,
+    provisioner: Provisioner | None,
+) -> None:
+    """Start a fresh quota epoch after a paid renewal.
+
+    If the provisioner can read counters, snapshot them immediately. Otherwise
+    the next controller poll establishes the baseline. In either case old
+    cumulative counters are never added to the new quota.
+    """
+    service.traffic_used_bytes = 0
+    state = await session.get(ServiceTrafficState, service.id)
+    if state is not None:
+        await session.delete(state)
+        # Flush the deletion before inserting a new row with the same primary
+        # key when a fresh counter snapshot is available below.
+        await session.flush()
+    if provisioner is None or not hasattr(provisioner, "read_peer_stats"):
+        return
+    try:
+        stats = await asyncio.to_thread(provisioner.read_peer_stats, _peer(service))
+    except Exception as exc:  # noqa: BLE001 - renewal must not be lost due to stats
+        logger.warning("Could not snapshot counters during renewal: %s", exc)
+        return
+    session.add(ServiceTrafficState(
+        service_id=service.id,
+        baseline_rx=stats.rx,
+        baseline_tx=stats.tx,
+        last_rx=stats.rx,
+        last_tx=stats.tx,
+        last_sync_at=utcnow(),
+    ))
+
+
+async def renew_service(
+    session: AsyncSession,
+    user_id: int,
+    service_ref: str,
+    provisioner: Provisioner | None = None,
+) -> Service:
     user = _validate_user(await session.get(User, user_id))
     result = await session.execute(
         select(Service).where(Service.service_ref == service_ref, Service.user_id == user_id)
     )
     service = result.scalar_one_or_none()
-    if service is None or not service.is_active:
-        raise BusinessError("Service not found or inactive.")
+    if service is None:
+        raise BusinessError("Service not found.")
+    if not service.is_active and provisioner is None:
+        raise BusinessError("A provisioner is required to restore an inactive service.")
     product = _validate_product(await session.get(Product, service.product_id))
+    peer = _peer(service)
+    provisioned = False
     try:
         debit = await session.execute(
             update(User)
@@ -362,8 +563,15 @@ async def renew_service(session: AsyncSession, user_id: int, service_ref: str) -
         )
         session.add(order)
         await session.flush()
+        if not service.is_active:
+            # Quota/expiry enforcement removes the peer. Recreate it before
+            # marking the renewed service active again.
+            await asyncio.to_thread(provisioner.provision, peer)
+            provisioned = True
+        service.is_active = True
         start = max(_as_utc(service.expires_at), utcnow())
         service.expires_at = start + timedelta(days=product.days)
+        await _reset_traffic_accounting(session, service, provisioner)
         session.add(Transaction(
             user_id=user.telegram_id,
             order_id=order.id,
@@ -375,7 +583,7 @@ async def renew_service(session: AsyncSession, user_id: int, service_ref: str) -
         await session.commit()
         return service
     except Exception:
-        await session.rollback()
+        await _rollback_and_revoke(session, provisioner, peer, provisioned)
         raise
 
 

@@ -33,6 +33,7 @@ def admin_menu() -> InlineKeyboardMarkup:
         [button("🧾 سفارش‌ها", "admin:orders")],
         [button("👥 کاربران", "admin:users")],
         [button("⚙️ تنظیمات", "admin:settings")],
+        [button("🔄 به‌روزرسانی داده‌ها و راه‌اندازی ربات", "admin:refresh")],
         [button("📣 پیام همگانی", "admin:broadcast:start")],
         [button("📋 گزارش فعالیت", "admin:audit")],
         back_row(),

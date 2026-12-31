@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,9 +27,20 @@ class Settings(BaseSettings):
     mikrotik_wireguard_interface: str = "wireguard1"
     mikrotik_use_ssl: bool = False
 
+    # Automatic product creation defaults. The Telegram product form asks only
+    # for duration and traffic; these values fill the remaining required fields.
+    default_product_price: int | None = None
+    wireguard_endpoint: str = ""
+    wireguard_server_public_key: str = ""
+
     bank_card_number: str = ""
     bank_account_name: str = ""
     bank_description: str = ""
+
+    @field_validator("default_product_price", mode="before")
+    @classmethod
+    def empty_default_price_is_unset(cls, value):
+        return None if value in (None, "") else value
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

@@ -17,6 +17,9 @@ RUNTIME_FIELDS = (
     "mikrotik_password",
     "mikrotik_wireguard_interface",
     "mikrotik_use_ssl",
+    "default_product_price",
+    "wireguard_endpoint",
+    "wireguard_server_public_key",
     "bank_card_number",
     "bank_account_name",
     "bank_description",
@@ -36,6 +39,9 @@ EDITABLE_RUNTIME_FIELDS = frozenset(
         "mikrotik_username",
         "mikrotik_password",
         "mikrotik_wireguard_interface",
+        "default_product_price",
+        "wireguard_endpoint",
+        "wireguard_server_public_key",
         "bank_card_number",
         "bank_account_name",
         "bank_description",
@@ -62,7 +68,12 @@ async def get_runtime_settings(session: AsyncSession) -> Settings:
     for field in RUNTIME_FIELDS:
         row = await session.get(Setting, field)
         if row is not None:
-            overrides[field] = decrypt_setting_value(field, row.value)
+            value = decrypt_setting_value(field, row.value)
+            # An empty optional numeric setting means "not set", rather than
+            # being passed to Pydantic as an invalid integer.
+            if field == "default_product_price" and value == "":
+                continue
+            overrides[field] = value
     # Init values take precedence over .env; unset fields keep their environment
     # defaults. bot_token, admin IDs, database URL and APP_SECRET_KEY are never
     # editable through this runtime settings mechanism.

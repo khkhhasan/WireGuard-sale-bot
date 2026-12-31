@@ -1,14 +1,18 @@
+from types import SimpleNamespace
+
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from app.models import Base, Order, Product, Service, Setting, User
+from app.models import Base, Order, Product, Service, ServiceTrafficState, Setting, User
 from app.runtime import get_runtime_settings, set_runtime_setting
 from app.security import generate_wireguard_keypair
 from app.services import (
     BusinessError,
     approve_order,
+    automatic_product_defaults,
+    create_automatic_product,
     create_topup_order,
     renew_service,
     wallet_purchase,
@@ -81,6 +85,8 @@ async def test_wallet_purchase_provisions_and_debits_once(session_factory):
         assert "[Interface]" in config
         assert service.address in config
         assert service.endpoint in config
+        state = await session.get(ServiceTrafficState, service.id)
+        assert (state.baseline_rx, state.last_rx, state.last_tx) == (0, 0, 0)
 
     async with session_factory() as session:
         second = await wallet_purchase(session, user_id, product_id, provisioner)
@@ -154,3 +160,85 @@ async def test_runtime_settings_encrypt_and_decrypt_sensitive_values(session_fac
         runtime = await get_runtime_settings(session)
         assert runtime.mikrotik_password == "secret-password"
         assert runtime.provisioner == "mikrotik"
+
+
+@pytest.mark.asyncio
+async def test_automatic_product_uses_previous_product_as_template(session_factory):
+    _, product_id = await make_user_and_product(session_factory)
+    async with session_factory() as session:
+        original = await session.get(Product, product_id)
+        product = await create_automatic_product(
+            session, admin_id=1, days=10, traffic_mb=20
+        )
+        assert product.days == 10
+        assert product.traffic_mb == 20
+        assert product.price_toman == original.price_toman
+        assert product.endpoint == original.endpoint
+        assert product.server_public_key == original.server_public_key
+        assert product.name == "WireGuard · 10 روز"
+        assert product.dns == original.dns
+
+
+@pytest.mark.asyncio
+async def test_automatic_product_requires_server_template(session_factory):
+    async with session_factory() as session:
+        with pytest.raises(BusinessError):
+            await automatic_product_defaults(session)
+
+
+@pytest.mark.asyncio
+async def test_inactive_service_renewal_reprovisions_and_resets_quota(session_factory):
+    user_id, product_id = await make_user_and_product(session_factory)
+    provisioner = FakeProvisioner()
+    async with session_factory() as session:
+        service = await wallet_purchase(session, user_id, product_id, provisioner)
+        service_ref = service.service_ref
+        service.is_active = False
+        service.traffic_used_bytes = 999
+        await session.commit()
+
+    async with session_factory() as session:
+        renewed = await renew_service(
+            session, user_id, service_ref, provisioner=provisioner
+        )
+        assert renewed.is_active
+        assert renewed.traffic_used_bytes == 0
+        assert len(provisioner.provisioned) == 2
+        assert (await session.get(User, user_id)).wallet_balance == 80_000
+
+
+@pytest.mark.asyncio
+async def test_active_renewal_replaces_traffic_snapshot(session_factory):
+    class StatsProvisioner(FakeProvisioner):
+        def read_peer_stats(self, peer):
+            return SimpleNamespace(rx=100, tx=200)
+
+    user_id, product_id = await make_user_and_product(session_factory)
+    provisioner = StatsProvisioner()
+    async with session_factory() as session:
+        service = await wallet_purchase(session, user_id, product_id, provisioner)
+        service_ref = service.service_ref
+
+    async with session_factory() as session:
+        renewed = await renew_service(
+            session, user_id, service_ref, provisioner=provisioner
+        )
+        state = await session.get(ServiceTrafficState, renewed.id)
+        assert renewed.traffic_used_bytes == 0
+        assert (state.baseline_rx, state.last_rx, state.last_tx) == (100, 100, 200)
+
+
+@pytest.mark.asyncio
+async def test_automatic_product_can_discover_mikrotik_server(session_factory, monkeypatch):
+    server_key, _ = generate_wireguard_keypair()
+    spec = SimpleNamespace(
+        endpoint="vpn.example.com:51820", public_key=server_key
+    )
+    provisioner = SimpleNamespace(read_server_spec=lambda: spec)
+    monkeypatch.setattr("app.services.get_provisioner", lambda _settings: provisioner)
+    async with session_factory() as session:
+        await set_runtime_setting(session, "provisioner", "mikrotik")
+        await session.commit()
+        defaults = await automatic_product_defaults(session)
+    assert defaults["endpoint"] == spec.endpoint
+    assert defaults["server_public_key"] == server_key

@@ -83,6 +83,21 @@ class Service(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class ServiceTrafficState(Base):
+    __tablename__ = "service_traffic_states"
+
+    service_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("services.id", ondelete="CASCADE"), primary_key=True
+    )
+    baseline_rx: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    baseline_tx: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    last_rx: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    last_tx: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    last_sync_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
 class Transaction(Base):
     __tablename__ = "transactions"
 

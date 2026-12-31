@@ -1,9 +1,8 @@
 import asyncio
-import base64
-import binascii
 import html
 import ipaddress
 import logging
+import signal
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -43,20 +42,27 @@ from .services import (
     BusinessError,
     adjust_wallet,
     approve_order,
+    automatic_product_defaults,
+    create_automatic_product,
     create_card_order,
     create_topup_order,
     get_or_create_user,
     reject_order,
     renew_service,
     set_user_blocked,
+    validate_product_endpoint,
+    validate_product_public_key,
     wallet_purchase,
 )
+from .supervisor import BotSupervisor
+from .traffic import TrafficController
 from .wireguard import ProvisioningError, build_config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 settings = get_settings()
 router = Router()
+_supervisor: BotSupervisor | None = None
 
 
 def is_admin(user_id: int) -> bool:
@@ -478,7 +484,10 @@ async def config_command(message: Message, command: CommandObject) -> None:
 async def renew_from_message(message: Message, user_id: int, service_ref: str) -> None:
     try:
         async with SessionLocal() as session:
-            service = await renew_service(session, user_id, service_ref)
+            provisioner = await get_provisioner_for_session(session)
+            service = await renew_service(
+                session, user_id, service_ref, provisioner=provisioner
+            )
         await message.answer(
             f"✅ تمدید موفق شد.\nشناسه: <code>{esc(service.service_ref)}</code>\n"
             f"انقضای جدید: {format_datetime(service.expires_at)}"
@@ -517,13 +526,9 @@ async def service_renew_callback(callback: CallbackQuery) -> None:
 
 
 class ProductForm(StatesGroup):
-    name = State()
-    description = State()
-    price = State()
+    # Every other product field is resolved automatically by the service layer.
     days = State()
     traffic = State()
-    endpoint = State()
-    server_key = State()
 
 
 class CreditForm(StatesGroup):
@@ -586,6 +591,48 @@ async def admin_open_callback(callback: CallbackQuery) -> None:
     await admin_panel(callback.message)
 
 
+@router.callback_query(F.data == "admin:refresh")
+async def admin_refresh_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer("در حال به‌روزرسانی داده‌ها و تنظیمات…")
+    try:
+        # create_all is idempotent and also adds newly introduced tables to an
+        # existing SQLite/PostgreSQL installation without dropping data.
+        await init_db()
+        async with SessionLocal() as session:
+            # Force a fresh read/decrypt of every runtime setting and requery
+            # dashboard data instead of relying on a cached admin response.
+            await get_runtime_settings(session)
+            await bank_details(session)
+            users_count = await session.scalar(select(func.count()).select_from(User))
+            products_count = await session.scalar(select(func.count()).select_from(Product))
+            orders_count = await session.scalar(select(func.count()).select_from(Order))
+            session.add(AuditLog(
+                admin_id=callback.from_user.id,
+                action="refresh_panel",
+                details=f"users={users_count or 0}; products={products_count or 0}; orders={orders_count or 0}",
+            ))
+            await session.commit()
+    except Exception:
+        logger.exception("Admin panel refresh failed")
+        await callback.message.answer("❌ به‌روزرسانی داده‌ها ناموفق بود؛ ربات restart نشد.")
+        return
+
+    # stop_polling waits for the current update handler, so requesting here is
+    # safe: this callback can finish its Telegram response before the old
+    # polling generation is torn down.
+    if _supervisor is not None:
+        _supervisor.request_restart()
+    await edit_or_answer(
+        callback,
+        "✅ داده‌ها و تنظیمات از دیتابیس به‌روز شدند.\n"
+        "ربات با session و تنظیمات تازه راه‌اندازی مجدد می‌شود.",
+        markup([back_row("admin:open")]),
+    )
+
+
 @router.callback_query(F.data == "admin:products")
 async def admin_products_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
@@ -604,9 +651,23 @@ async def admin_add_product_callback(callback: CallbackQuery, state: FSMContext)
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
         return
-    await callback.answer()
-    await state.set_state(ProductForm.name)
-    await callback.message.answer("نام محصول را ارسال کنید یا /cancel بزنید.")
+    await callback.answer("در حال آماده‌سازی مقادیر خودکار…")
+    try:
+        async with SessionLocal() as session:
+            # Fail before asking questions if no automatic server template is
+            # available; the administrator can configure it in Network settings.
+            await automatic_product_defaults(session)
+    except BusinessError as exc:
+        await callback.message.answer(f"❌ {esc(exc)}")
+        return
+    except Exception:
+        logger.exception("Could not resolve automatic product defaults")
+        await callback.message.answer("❌ دریافت مقادیر خودکار ناموفق بود.")
+        return
+    await state.set_state(ProductForm.days)
+    await callback.message.answer(
+        "مدت اعتبار محصول را برحسب روز وارد کنید یا /cancel بزنید."
+    )
 
 
 @router.callback_query(F.data.startswith("admin:product:toggle:"))
@@ -657,44 +718,11 @@ async def admin_product_callback(callback: CallbackQuery) -> None:
     await edit_or_answer(callback, text, keyboard)
 
 
-@router.message(ProductForm.name)
-async def product_form_name(message: Message, state: FSMContext) -> None:
+@router.message(ProductForm.days)
+async def product_form_days(message: Message, state: FSMContext) -> None:
     if not is_admin(message.from_user.id):
         await state.clear()
         return
-    value = (message.text or "").strip()
-    if not value:
-        await message.answer("نام نمی‌تواند خالی باشد.")
-        return
-    await state.update_data(name=value)
-    await state.set_state(ProductForm.description)
-    await message.answer("توضیحات محصول را ارسال کنید یا /skip بزنید.")
-
-
-@router.message(ProductForm.description)
-async def product_form_description(message: Message, state: FSMContext) -> None:
-    value = (message.text or "").strip()
-    await state.update_data(description=None if value == "/skip" else value)
-    await state.set_state(ProductForm.price)
-    await message.answer("قیمت به تومان را عدد وارد کنید.")
-
-
-@router.message(ProductForm.price)
-async def product_form_price(message: Message, state: FSMContext) -> None:
-    try:
-        value = int((message.text or "").strip())
-        if value < 0:
-            raise ValueError
-    except ValueError:
-        await message.answer("قیمت باید عدد صحیح غیرمنفی باشد.")
-        return
-    await state.update_data(price=value)
-    await state.set_state(ProductForm.days)
-    await message.answer("مدت اعتبار را برحسب روز وارد کنید.")
-
-
-@router.message(ProductForm.days)
-async def product_form_days(message: Message, state: FSMContext) -> None:
     try:
         value = int((message.text or "").strip())
         if value <= 0:
@@ -704,72 +732,45 @@ async def product_form_days(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(days=value)
     await state.set_state(ProductForm.traffic)
-    await message.answer("حجم را به مگابایت وارد کنید؛ برای نامحدود عدد 0 را بزنید.")
+    await message.answer(
+        "حجم را به مگابایت وارد کنید؛ برای نامحدود عدد 0 را بزنید."
+    )
 
 
 @router.message(ProductForm.traffic)
 async def product_form_traffic(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
     try:
-        value = int((message.text or "").strip())
-        if value < 0:
+        traffic_mb = int((message.text or "").strip())
+        if traffic_mb < 0:
             raise ValueError
     except ValueError:
         await message.answer("حجم باید عدد صحیح غیرمنفی باشد.")
         return
-    await state.update_data(traffic=value)
-    await state.set_state(ProductForm.endpoint)
-    await message.answer("Endpoint سرور را وارد کنید؛ مثال: vpn.example.com:51820")
-
-
-@router.message(ProductForm.endpoint)
-async def product_form_endpoint(message: Message, state: FSMContext) -> None:
-    value = (message.text or "").strip()
-    if ":" not in value or not value.rsplit(":", 1)[1].isdigit():
-        await message.answer("Endpoint معتبر نیست؛ مثال: vpn.example.com:51820")
-        return
-    await state.update_data(endpoint=value)
-    await state.set_state(ProductForm.server_key)
-    await message.answer("Public Key سرور WireGuard را ارسال کنید.")
-
-
-@router.message(ProductForm.server_key)
-async def product_form_server_key(message: Message, state: FSMContext) -> None:
-    if not is_admin(message.from_user.id):
-        await state.clear()
-        return
-    value = (message.text or "").strip()
-    try:
-        if len(base64.b64decode(value, validate=True)) != 32:
-            raise ValueError
-    except (ValueError, binascii.Error):
-        await message.answer("Public Key مربوط به WireGuard معتبر نیست.")
-        return
     data = await state.get_data()
-    async with SessionLocal() as session:
-        runtime_settings = await get_runtime_settings(session)
-        product = Product(
-            name=data["name"],
-            description=data.get("description"),
-            price_toman=data["price"],
-            days=data["days"],
-            traffic_mb=data["traffic"],
-            endpoint=data["endpoint"],
-            server_public_key=value,
-            allowed_ips="0.0.0.0/0, ::/0",
-            dns=runtime_settings.wireguard_dns,
-            is_active=True,
-        )
-        session.add(product)
-        await session.flush()
-        session.add(AuditLog(
-            admin_id=message.from_user.id,
-            action="create_product",
-            target=str(product.id),
-            details=product.name,
-        ))
-        await session.commit()
+    try:
+        async with SessionLocal() as session:
+            product = await create_automatic_product(
+                session,
+                admin_id=message.from_user.id,
+                days=data["days"],
+                traffic_mb=traffic_mb,
+            )
+    except BusinessError as exc:
+        await message.answer(f"❌ {esc(exc)}")
+        return
+    except Exception:
+        logger.exception("Automatic product creation failed")
+        await message.answer("❌ ساخت محصول با خطا مواجه شد.")
+        return
     await state.clear()
-    await message.answer(f"✅ محصول #{product.id} ایجاد شد.")
+    traffic_label = "نامحدود" if product.traffic_mb == 0 else f"{product.traffic_mb:,} مگابایت"
+    await message.answer(
+        f"✅ محصول #{product.id} با مقادیر خودکار ایجاد شد.\n"
+        f"مدت: {product.days} روز | حجم: {traffic_label}"
+    )
 
 
 @router.callback_query(F.data == "admin:orders")
@@ -1207,7 +1208,9 @@ async def admin_network_settings_callback(callback: CallbackQuery) -> None:
         f"Provisioner: <code>{esc(runtime.provisioner)}</code>\n"
         f"Interface: <code>{esc(runtime.wireguard_interface)}</code>\n"
         f"Address pool: <code>{esc(runtime.wireguard_address_pool)}</code>\n"
-        f"DNS: <code>{esc(runtime.wireguard_dns)}</code>"
+        f"DNS: <code>{esc(runtime.wireguard_dns)}</code>\n"
+        f"قیمت پیش‌فرض محصول: {runtime.default_product_price if runtime.default_product_price is not None else 'از محصول قبلی'}\n"
+        f"Endpoint پیش‌فرض: <code>{esc(runtime.wireguard_endpoint or 'از محصول قبلی')}</code>"
     )
     keyboard = markup([
         [button("تغییر Provisioner", "admin:settings:provisioner")],
@@ -1216,6 +1219,11 @@ async def admin_network_settings_callback(callback: CallbackQuery) -> None:
             button("DNS", "admin:settings:edit:wireguard_dns"),
         ],
         [button("Address pool", "admin:settings:edit:wireguard_address_pool")],
+        [
+            button("قیمت پیش‌فرض محصول", "admin:settings:edit:default_product_price"),
+            button("Endpoint پیش‌فرض", "admin:settings:edit:wireguard_endpoint"),
+        ],
+        [button("Public Key سرور", "admin:settings:edit:wireguard_server_public_key")],
         back_row("admin:settings"),
     ])
     await edit_or_answer(callback, text, keyboard)
@@ -1380,6 +1388,14 @@ async def runtime_setting_value_handler(message: Message, state: FSMContext) -> 
                 raise ValueError
         if key == "wireguard_address_pool" and value:
             ipaddress.ip_network(value, strict=False)
+        if key == "default_product_price" and value:
+            price = int(value)
+            if price < 0:
+                raise ValueError
+        if key == "wireguard_endpoint" and value:
+            validate_product_endpoint(value)
+        if key == "wireguard_server_public_key" and value:
+            validate_product_public_key(value)
     except ValueError:
         await message.answer("مقدار واردشده معتبر نیست؛ دوباره تلاش کن.")
         return
@@ -1400,19 +1416,43 @@ async def runtime_setting_value_handler(message: Message, state: FSMContext) -> 
 
 
 async def main() -> None:
+    global _supervisor
     if not settings.bot_token:
         raise SystemExit("BOT_TOKEN is missing. Copy .env.example to .env and set it.")
     if not settings.admin_ids:
         raise SystemExit("ADMIN_TELEGRAM_IDS is missing. Set at least one Telegram admin ID.")
     await init_db()
-    bot = Bot(
-        settings.bot_token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-    dispatcher = Dispatcher()
-    dispatcher.include_router(router)
-    logger.info("Starting Telegram bot")
-    await dispatcher.start_polling(bot)
+
+    def make_bot() -> Bot:
+        return Bot(
+            settings.bot_token,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        )
+
+    def make_dispatcher() -> Dispatcher:
+        dispatcher = Dispatcher()
+        dispatcher.include_router(router)
+        return dispatcher
+
+    supervisor = BotSupervisor(make_bot, make_dispatcher)
+    _supervisor = supervisor
+    traffic_controller = TrafficController(SessionLocal)
+    traffic_task = asyncio.create_task(traffic_controller.run())
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, supervisor.stop)
+        except NotImplementedError:
+            # Windows/event loops without Unix signal support.
+            pass
+    logger.info("Starting Telegram bot and MikroTik traffic controller")
+    try:
+        await supervisor.run()
+    finally:
+        supervisor.stop()
+        traffic_task.cancel()
+        await asyncio.gather(traffic_task, return_exceptions=True)
+        _supervisor = None
 
 
 if __name__ == "__main__":

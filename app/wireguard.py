@@ -19,11 +19,26 @@ class PeerSpec:
     service_ref: str
 
 
+@dataclass(frozen=True)
+class PeerStats:
+    rx: int
+    tx: int
+
+
+@dataclass(frozen=True)
+class WireGuardServerSpec:
+    endpoint: str
+    public_key: str
+
+
 class Provisioner(Protocol):
     def provision(self, peer: PeerSpec) -> None:
         ...
 
     def revoke(self, peer: PeerSpec) -> None:
+        ...
+
+    def read_peer_stats(self, peer: PeerSpec) -> PeerStats:
         ...
 
 
@@ -36,6 +51,9 @@ class UnconfiguredProvisioner:
     def revoke(self, peer: PeerSpec) -> None:
         raise ProvisioningError("Provisioning is not configured.")
 
+    def read_peer_stats(self, peer: PeerSpec) -> PeerStats:
+        raise ProvisioningError("Traffic accounting is not configured.")
+
 
 class LocalWireGuardProvisioner:
     """Provision peers on an already configured wg interface on this host."""
@@ -43,7 +61,7 @@ class LocalWireGuardProvisioner:
     def __init__(self, settings: Settings):
         self.interface = settings.wireguard_interface
 
-    def _run(self, args: list[str]) -> None:
+    def _run(self, args: list[str]) -> str:
         try:
             result = subprocess.run(
                 args,
@@ -59,6 +77,7 @@ class LocalWireGuardProvisioner:
             # keeping errors concise also avoids leaking server details in chats.
             detail = (result.stderr or result.stdout or "unknown error").strip()
             raise ProvisioningError(f"WireGuard command failed: {detail}")
+        return result.stdout.strip()
 
     def provision(self, peer: PeerSpec) -> None:
         self._run([
@@ -70,6 +89,18 @@ class LocalWireGuardProvisioner:
 
     def revoke(self, peer: PeerSpec) -> None:
         self._run(["wg", "set", self.interface, "peer", peer.public_key, "remove"])
+
+    def read_peer_stats(self, peer: PeerSpec) -> PeerStats:
+        output = self._run([
+            "wg", "show", self.interface, "peer", peer.public_key, "transfer",
+        ])
+        fields = output.split()
+        if len(fields) < 2:
+            raise ProvisioningError("Could not read WireGuard peer counters.")
+        try:
+            return PeerStats(rx=int(fields[-2]), tx=int(fields[-1]))
+        except ValueError as exc:
+            raise ProvisioningError("Invalid WireGuard peer counters.") from exc
 
 
 class MikroTikProvisioner:
@@ -129,6 +160,81 @@ class MikroTikProvisioner:
                     resource.remove(**{".id": item[".id"]})
         except Exception as exc:
             raise ProvisioningError(f"MikroTik revocation failed: {exc}") from exc
+        finally:
+            pool.disconnect()
+
+    def read_peer_stats(self, peer: PeerSpec) -> PeerStats:
+        """Read RouterOS's cumulative per-peer RX and TX byte counters."""
+        api, pool = self._connect()
+        try:
+            resource = api.get_resource("/interface/wireguard/peers")
+            for item in resource.get() or []:
+                if item.get("name") != peer.username:
+                    continue
+                try:
+                    # RouterOS API stringifies integer fields. Parse explicitly;
+                    # the library's default structure otherwise leaves them as
+                    # StringField values.
+                    rx = int(item.get("rx") or 0)
+                    tx = int(item.get("tx") or 0)
+                except (TypeError, ValueError) as exc:
+                    raise ProvisioningError(
+                        "MikroTik returned invalid WireGuard peer counters."
+                    ) from exc
+                if rx < 0 or tx < 0:
+                    raise ProvisioningError("MikroTik returned negative peer counters.")
+                return PeerStats(rx=rx, tx=tx)
+            raise ProvisioningError("The MikroTik WireGuard peer was not found.")
+        except ProvisioningError:
+            raise
+        except Exception as exc:
+            raise ProvisioningError(f"Could not read MikroTik peer counters: {exc}") from exc
+        finally:
+            pool.disconnect()
+
+    def read_server_spec(self) -> WireGuardServerSpec:
+        """Read only the server interface's public key and listen port.
+
+        The API response can also contain private-key; it is deliberately never
+        accessed, logged, or returned by this method.
+        """
+        api, pool = self._connect()
+        try:
+            resource = api.get_resource("/interface/wireguard")
+            for item in resource.get() or []:
+                if item.get("name") != self.settings.mikrotik_wireguard_interface:
+                    continue
+                public_key = str(item.get("public-key") or "").strip()
+                try:
+                    listen_port = int(item.get("listen-port", ""))
+                except (TypeError, ValueError) as exc:
+                    raise ProvisioningError(
+                        "MikroTik returned an invalid WireGuard listen port."
+                    ) from exc
+                if not public_key or not 1 <= listen_port <= 65535:
+                    raise ProvisioningError(
+                        "MikroTik WireGuard interface is missing its public key or port."
+                    )
+                host = self.settings.mikrotik_host.strip()
+                if not host or "://" in host:
+                    raise ProvisioningError("MikroTik host must be a hostname or IP address.")
+                if host.count(":") > 1 and not host.startswith("["):
+                    host = f"[{host}]"
+                elif host.count(":") == 1 and not host.startswith("["):
+                    raise ProvisioningError(
+                        "MikroTik host must not include a port; use the port setting."
+                    )
+                endpoint = self.settings.wireguard_endpoint or f"{host}:{listen_port}"
+                return WireGuardServerSpec(endpoint=endpoint, public_key=public_key)
+            raise ProvisioningError(
+                "The configured MikroTik WireGuard interface was not found."
+            )
+        except ProvisioningError:
+            raise
+        except Exception as exc:
+            # RouterOS interface responses can contain sensitive fields; keep
+            # raw API error payloads out of logs and Telegram errors.
+            raise ProvisioningError("Could not read MikroTik server settings.") from exc
         finally:
             pool.disconnect()
 
