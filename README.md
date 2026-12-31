@@ -2,9 +2,9 @@
 
 ربات تلگرام برای فروش و مدیریت سرویس‌های WireGuard، با پنل مدیر داخل خود تلگرام.
 
-## وضعیت فعلی (MVP)
+## وضعیت فعلی
 
-این مخزن یک **هستهٔ عملیاتی MVP** است، نه نسخهٔ نهایی همهٔ ۲۹ بخش پرامپت اولیه. موارد پیاده‌شده:
+این مخزن یک **هستهٔ عملیاتی توسعه‌یافته** است؛ موارد پیاده‌شده:
 
 - ربات تلگرام با `aiogram 3` و منوهای Inline Keyboard فارسی
 - ثبت کاربر، محصولات، سفارش‌ها، سرویس‌ها، تراکنش‌ها و لاگ فعالیت مدیر
@@ -15,6 +15,7 @@
   - مشاهده و تأیید/رد سفارش و رسید
   - مشاهده کاربر، مسدود/رفع مسدودی و اصلاح موجودی با دلیل
   - تنظیم اطلاعات کارت، حالت تعمیرات، پیام همگانی و گزارش فعالیت
+  - وضعیت غیرحساس سامانه (`/health`) و گزارش‌های واقعی XLSX/CSV (`/reports`)
 - خرید با کیف پول، تمدید با کیف پول، درخواست کارت-to-کارت و شارژ کیف پول
 - تولید کلید مستقل X25519/WireGuard برای هر سرویس و رمزنگاری Private Key با Fernet
 - ساخت فایل `.conf` سازگار با اپلیکیشن رسمی WireGuard و ارسال آن در تلگرام
@@ -24,8 +25,10 @@
   - `mikrotik`: RouterOS API v7 برای ایجاد/حذف Peer و خواندن `rx`/`tx`
 - حسابداری پایدار مصرف هر Peer با `rx + tx`، enforcement حجم و انقضا، و ساخت دوباره Peer هنگام renewal
 - SQLite برای توسعه و PostgreSQL برای Docker Compose
+- initialization نسخه‌دار و idempotent schema با جدول `schema_migrations`
+- backup/restore رمزنگاری‌شده و قابل استفاده برای SQLite و PostgreSQL
 - کسر اتمیک موجودی و claim اتمیک سفارش برای کاهش ریسک پرداخت تکراری
-- تست‌های خودکار هسته مالی، کلیدها و rollback
+- تست‌های خودکار هسته مالی، کلیدها، rollback، reports و backup
 
 ## مهم: مواردی که هنوز کامل نشده‌اند
 
@@ -34,7 +37,7 @@
 1. اعمال واقعی محدودیت سه اتصال هم‌زمان؛ WireGuard به‌تنهایی چنین شمارشی ندارد
 2. مدیریت چند MikroTik، انتقال کاربر، مانیتورینگ ظرفیت و صف شبکه
 3. درگاه پرداخت آنلاین، reconciliation بانکی و outbox مقاوم در برابر crash
-4. بکاپ رمزنگاری‌شده، بازیابی، مانیتورینگ، امنیت چندسطحی مدیران و گزارش‌های XLSX/CSV
+4. مانیتورینگ پیشرفته، امنیت چندسطحی مدیران و outbox مقاوم در برابر crash
 5. سیستم معرف/نمایندگی، تیکت، آموزش و سایر ماژول‌های بازاریابی
 6. آزمون lab روی RouterOS واقعی و verification سرویس systemd در VPS هدف
 
@@ -119,7 +122,21 @@ docker compose up --build -d
 docker compose logs -f bot
 ```
 
- Compose دیتابیس PostgreSQL و volume پایدار می‌سازد. دیتابیس در اولین اجرا با `create_all` ساخته می‌شود؛ برای ارتقای schema در Production از Alembic migration استفاده کنید.
+ Compose دیتابیس PostgreSQL و volume پایدار می‌سازد. `init_db` جدول‌های missing را به‌صورت additive و idempotent می‌سازد و نسخهٔ baseline را در `schema_migrations` ثبت می‌کند؛ داده‌های موجود حذف یا بازنویسی نمی‌شوند.
+
+## backup و restore رمزنگاری‌شده
+
+قبل از restore، ربات را متوقف کنید. فایل backup شامل اطلاعات تجاری و تنظیمات حساس است، اما کل payload با `APP_SECRET_KEY` و Fernet رمز می‌شود؛ آن را در chat یا storage عمومی ارسال نکنید.
+
+```bash
+# ایجاد backup با permissions 600
+python -m app.backup create /secure/backups/wireguard-sale.bin
+
+# restore پس از توقف ربات و با همان APP_SECRET_KEY
+python -m app.backup restore /secure/backups/wireguard-sale.bin
+```
+
+Backup برای SQLite و PostgreSQL یکسان است و تمام جداول تجاری را شامل می‌شود. restore ابتدا format و ساختار همهٔ جداول را اعتبارسنجی می‌کند و در خطا rollback می‌شود.
 
 ## فعال‌سازی Provisioner
 
@@ -164,6 +181,8 @@ Endpoint و Public Key سرور می‌توانند در تنظیمات شبکه
 | `/topup AMOUNT` | درخواست شارژ دستی |
 | `/receipt ORDER_ID توضیح` | ارسال رسید |
 | `/admin` | پنل مدیر (فقط IDهای مجاز) |
+| `/health` | وضعیت غیرحساس دیتابیس و controller (فقط مدیر) |
+| `/reports` | دانلود گزارش XLSX/CSV (فقط مدیر) |
 | `/broadcast` | پیام همگانی برای مدیر |
 | `/cancel` | لغو فرم جاری |
 

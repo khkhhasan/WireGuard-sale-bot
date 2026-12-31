@@ -6,3 +6,4 @@ pydantic-settings>=2.2
 cryptography>=42
 python-dotenv>=1.0
 routeros-api>=0.21,<1
+openpyxl>=3.1,<4

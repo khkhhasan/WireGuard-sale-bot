@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 
 from .config import get_settings
 from .database import SessionLocal, init_db
+from .health import collect_health
 from .keyboards import (
     back_row,
     button,
@@ -29,6 +30,7 @@ from .keyboards import (
     users_keyboard,
 )
 from .models import AuditLog, Order, Product, Service, Setting, User, utcnow
+from .reports import ReportError, build_report
 from .runtime import (
     EDITABLE_RUNTIME_FIELDS,
     SENSITIVE_FIELDS,
@@ -63,6 +65,7 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 router = Router()
 _supervisor: BotSupervisor | None = None
+_traffic_task: asyncio.Task | None = None
 
 
 def is_admin(user_id: int) -> bool:
@@ -197,6 +200,8 @@ def help_text() -> str:
         "<code>/wallet</code> — موجودی کیف پول\n"
         "<code>/topup AMOUNT</code> — درخواست افزایش موجودی\n"
         "<code>/receipt ORDER_ID توضیح</code> — ارسال رسید\n"
+        "<code>/health</code> — وضعیت سامانه (مدیر)\n"
+        "<code>/reports</code> — گزارش‌های مدیریتی (مدیر)\n"
         "مدیر می‌تواند از <code>/admin</code> وارد پنل تلگرام شود."
     )
 
@@ -630,6 +635,104 @@ async def admin_refresh_callback(callback: CallbackQuery) -> None:
         "✅ داده‌ها و تنظیمات از دیتابیس به‌روز شدند.\n"
         "ربات با session و تنظیمات تازه راه‌اندازی مجدد می‌شود.",
         markup([back_row("admin:open")]),
+    )
+
+
+def _controller_running() -> bool:
+    return _traffic_task is not None and not _traffic_task.done()
+
+
+async def _health_text() -> str:
+    async with SessionLocal() as session:
+        status = await collect_health(session, controller_running=_controller_running())
+    return (
+        "🩺 <b>وضعیت سامانه</b>\n"
+        f"دیتابیس: ✅ متصل ({esc(status['database_engine'])})\n"
+        f"Provisioner: <code>{esc(status['provisioner'])}</code>\n"
+        f"MikroTik: {'✅ پیکربندی شده' if status['mikrotik_configured'] else '⛔ ناقص'}\n"
+        f"Traffic controller: {'✅ در حال اجرا' if status['traffic_controller'] == 'running' else '⛔ متوقف'}\n"
+        f"کاربران: {status['users']} | سرویس فعال: {status['active_services']} | در انتظار: {status['pending_orders']}"
+    )
+
+
+@router.message(Command("health"))
+async def health_command(message: Message) -> None:
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ دسترسی مدیر ندارید.")
+        return
+    try:
+        text = await _health_text()
+    except Exception:
+        logger.exception("Health check failed")
+        await message.answer("❌ بررسی وضعیت سامانه ناموفق بود.")
+        return
+    await message.answer(text)
+
+
+@router.callback_query(F.data == "admin:health")
+async def admin_health_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        text = await _health_text()
+    except Exception:
+        logger.exception("Health check failed")
+        await callback.message.answer("❌ بررسی وضعیت سامانه ناموفق بود.")
+        return
+    await edit_or_answer(callback, text, markup([back_row("admin:open")]))
+
+
+def _reports_keyboard():
+    return markup([
+        [button("📗 گزارش کامل XLSX", "admin:report:xlsx")],
+        [button("📄 سفارش‌ها CSV", "admin:report:csv")],
+        back_row("admin:open"),
+    ])
+
+
+@router.message(Command("reports"))
+async def reports_command(message: Message) -> None:
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ دسترسی مدیر ندارید.")
+        return
+    await message.answer("📊 انتخاب نوع گزارش:", reply_markup=_reports_keyboard())
+
+
+@router.callback_query(F.data == "admin:reports")
+async def admin_reports_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    await edit_or_answer(
+        callback, "📊 انتخاب نوع گزارش:", _reports_keyboard()
+    )
+
+
+@router.callback_query(F.data.startswith("admin:report:"))
+async def admin_report_download_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    format = callback.data.rsplit(":", 1)[1]
+    if format not in {"xlsx", "csv"}:
+        await callback.answer("نوع گزارش معتبر نیست.", show_alert=True)
+        return
+    await callback.answer("در حال ساخت گزارش…")
+    try:
+        async with SessionLocal() as session:
+            content, filename = await build_report(session, format)
+    except ReportError as exc:
+        await callback.message.answer(f"❌ {esc(exc)}")
+        return
+    except Exception:
+        logger.exception("Report generation failed")
+        await callback.message.answer("❌ ساخت گزارش ناموفق بود.")
+        return
+    await callback.message.answer_document(
+        document=BufferedInputFile(content, filename=filename)
     )
 
 
@@ -1416,7 +1519,7 @@ async def runtime_setting_value_handler(message: Message, state: FSMContext) -> 
 
 
 async def main() -> None:
-    global _supervisor
+    global _supervisor, _traffic_task
     if not settings.bot_token:
         raise SystemExit("BOT_TOKEN is missing. Copy .env.example to .env and set it.")
     if not settings.admin_ids:
@@ -1437,7 +1540,8 @@ async def main() -> None:
     supervisor = BotSupervisor(make_bot, make_dispatcher)
     _supervisor = supervisor
     traffic_controller = TrafficController(SessionLocal)
-    traffic_task = asyncio.create_task(traffic_controller.run())
+    _traffic_task = asyncio.create_task(traffic_controller.run())
+    traffic_task = _traffic_task
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -1453,6 +1557,7 @@ async def main() -> None:
         traffic_task.cancel()
         await asyncio.gather(traffic_task, return_exceptions=True)
         _supervisor = None
+        _traffic_task = None
 
 
 if __name__ == "__main__":
