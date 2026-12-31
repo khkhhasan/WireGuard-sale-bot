@@ -125,6 +125,33 @@ docker compose logs -f bot
 
  Compose دیتابیس PostgreSQL و volume پایدار می‌سازد. `init_db` جدول‌های missing را به‌صورت additive و idempotent می‌سازد و نسخهٔ baseline را در `schema_migrations` ثبت می‌کند؛ داده‌های موجود حذف یا بازنویسی نمی‌شوند.
 
+## به‌روزرسانی نصب موجود
+
+قبل از به‌روزرسانی، backup رمزنگاری‌شده بسازید. فایل `.env` و دیتابیس در Git نیستند و با `git pull` حذف نمی‌شوند؛ با این حال `git clean -fdx` یا حذف volume را اجرا نکنید.
+
+برای نصب systemd در مسیر معمول `/opt/wireguard-sale-bot`:
+
+```bash
+cd /opt/wireguard-sale-bot
+.venv/bin/python -m app.backup create /secure/backups/wireguard-sale-$(date +%Y%m%d-%H%M%S).bin
+sudo systemctl stop wireguard-sale-bot
+git pull --ff-only origin master
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -c "import asyncio; from app.database import init_db; asyncio.run(init_db())"
+sudo systemctl start wireguard-sale-bot
+sudo systemctl status --no-pager wireguard-sale-bot
+```
+
+برای Docker Compose، از همان دایرکتوری:
+
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs --tail=100 bot
+```
+
+اگر سرویس systemd ساخته نشده یا مسیر نصب متفاوت است، مسیر `cd` را با محل واقعی repository جایگزین کنید. به‌روزرسانی کد، آزمون واقعی RouterOS، Telegram، پرداخت آنلاین و سرویس target VPS را جایگزین نمی‌کند.
+
 ## backup و restore رمزنگاری‌شده
 
 قبل از restore، ربات را متوقف کنید. فایل backup شامل اطلاعات تجاری و تنظیمات حساس است، اما کل payload با `APP_SECRET_KEY` و Fernet رمز می‌شود؛ آن را در chat یا storage عمومی ارسال نکنید.
