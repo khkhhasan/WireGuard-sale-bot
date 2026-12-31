@@ -45,3 +45,30 @@ def test_installer_generates_valid_fernet_key_and_network_values():
     assert install.parse_fernet_key(key) == key
     assert install.parse_address_pool("10.8.0.0/24") == "10.8.0.0/24"
     assert install.parse_port("8728") == "8728"
+
+
+def test_show_token_uses_visible_input_without_displaying_existing_value(monkeypatch):
+    prompts = []
+
+    def fake_input(prompt):
+        prompts.append(prompt)
+        return "new-token"
+
+    def unexpected_getpass(prompt):
+        raise AssertionError("getpass should not be used in show-token mode")
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr(install.getpass, "getpass", unexpected_getpass)
+    value = install.ask(
+        "Telegram BOT_TOKEN",
+        default="old-token",
+        secret=False,
+        show_default=False,
+    )
+    assert value == "new-token"
+    assert "old-token" not in prompts[0]
+
+
+def test_show_token_flag_is_opt_in():
+    assert install.parse_args([]).show_token is False
+    assert install.parse_args(["--show-token"]).show_token is True

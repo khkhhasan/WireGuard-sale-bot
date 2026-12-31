@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import getpass
 import grp
@@ -33,13 +34,19 @@ def ask(
     secret: bool = False,
     required: bool = False,
     validator=None,
+    show_default: bool = True,
 ) -> str:
     while True:
         if secret:
             suffix = " [Enter to keep current value]" if default else ""
             value = getpass.getpass(f"{label}{suffix}: ")
         else:
-            suffix = f" [{default}]" if default else ""
+            if default and show_default:
+                suffix = f" [{default}]"
+            elif default:
+                suffix = " [Enter to keep current value]"
+            else:
+                suffix = ""
             value = input(f"{label}{suffix}: ").strip()
         if not value and default:
             value = default
@@ -250,13 +257,18 @@ WantedBy=multi-user.target
     print("systemd service enabled.")
 
 
-def prompt_basic_configuration(existing: dict[str, str]) -> dict[str, str]:
+def prompt_basic_configuration(
+    existing: dict[str, str], *, show_token: bool = False
+) -> dict[str, str]:
     """Ask only for the Telegram bot token and administrator Telegram IDs."""
+    if show_token:
+        print("Warning: BOT_TOKEN will be visible in the terminal and may be logged.")
     bot_token = ask(
         "Telegram BOT_TOKEN",
         default=existing.get("BOT_TOKEN", ""),
-        secret=True,
+        secret=not show_token,
         required=True,
+        show_default=False,
     )
     admin_ids = ask(
         "ADMIN_TELEGRAM_IDS (comma-separated)",
@@ -302,7 +314,18 @@ def prompt_basic_configuration(existing: dict[str, str]) -> dict[str, str]:
     return values
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Install WireGuard Sale Bot.")
+    parser.add_argument(
+        "--show-token",
+        action="store_true",
+        help="Echo BOT_TOKEN input so pasted tokens are visible (may expose secrets in logs).",
+    )
+    return parser.parse_args(argv)
+
+
 def main() -> None:
+    args = parse_args()
     if sys.version_info < (3, 10):  # noqa: UP036 - explicit runtime requirement
         raise InstallerError("Python 3.10 or newer is required.")
     print("WireGuard Sale Bot installer")
@@ -310,7 +333,7 @@ def main() -> None:
     existing = read_env_file()
     if existing:
         print("Existing settings are preserved; other settings can be edited from the Telegram panel.")
-    values = prompt_basic_configuration(existing)
+    values = prompt_basic_configuration(existing, show_token=args.show_token)
     write_env(values)
     ensure_venv()
     init_database()
