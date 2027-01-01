@@ -18,6 +18,7 @@ from app.models import (
 )
 from app.reports import build_report
 from app.security import encrypt_private_key, generate_wireguard_keypair
+from app.version import APP_VERSION
 
 
 async def make_session_factory():
@@ -135,6 +136,7 @@ async def test_health_status_is_non_secret_and_reports_controller():
     try:
         async with factory() as session:
             status = await collect_health(session, controller_running=True)
+        assert status["version"] == APP_VERSION
         assert status["database"] == "ok"
         assert status["database_engine"] == "sqlite"
         assert status["traffic_controller"] == "running"

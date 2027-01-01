@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import Order, Service, User
 from .runtime import get_runtime_settings
+from .version import APP_VERSION
 
 
 async def collect_health(
@@ -23,6 +24,7 @@ async def collect_health(
         select(func.count()).select_from(Order).where(Order.status == "pending")
     )
     return {
+        "version": APP_VERSION,
         "database": "ok",
         "database_engine": runtime.database_url.split(":", 1)[0].split("+", 1)[0],
         "provisioner": runtime.provisioner,

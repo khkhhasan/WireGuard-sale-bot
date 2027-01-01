@@ -132,6 +132,14 @@ docker compose logs -f bot
 
 ## به‌روزرسانی نصب موجود
 
+شمارهٔ هر release در `app/version.py` با `APP_VERSION` ذخیره می‌شود و با دستور `/version` یا `/health` قابل دیدن است. این اولین نسخهٔ شماره‌دار `1.0.0` است؛ برای هر update بعدی patch را یک عدد بالا ببرید (مثلاً `1.0.1`، `1.0.2`) و برای feature جدید minor را بالا ببرید. بعد از update می‌توانید نسخه را بررسی کنید:
+
+```bash
+.venv/bin/python -c "from app.version import APP_VERSION; print(APP_VERSION)"
+# یا در Docker:
+docker compose exec bot python -c "from app.version import APP_VERSION; print(APP_VERSION)"
+```
+
 قبل از به‌روزرسانی، backup رمزنگاری‌شده بسازید. فایل `.env` و دیتابیس در Git نیستند و با `git pull` حذف نمی‌شوند؛ با این حال `git clean -fdx` یا حذف volume را اجرا نکنید.
 
 برای نصب systemd در مسیر معمول `/opt/wireguard-sale-bot`:
@@ -143,6 +151,7 @@ sudo systemctl stop wireguard-sale-bot
 git pull --ff-only origin master
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -c "import asyncio; from app.database import init_db; asyncio.run(init_db())"
+.venv/bin/python -c "from app.version import APP_VERSION; print(APP_VERSION)"
 sudo systemctl start wireguard-sale-bot
 sudo systemctl status --no-pager wireguard-sale-bot
 ```
@@ -150,7 +159,9 @@ sudo systemctl status --no-pager wireguard-sale-bot
 برای Docker Compose، از همان دایرکتوری:
 
 ```bash
+git pull --ff-only origin master
 docker compose up -d --build
+docker compose exec bot python -c "from app.version import APP_VERSION; print(APP_VERSION)"
 docker compose ps
 docker compose logs --tail=100 bot
 ```
@@ -277,7 +288,8 @@ Address pool هر سرور برای تخصیص IP مشتریان همان سرو
 | `/admin` | پنل مدیر (فقط IDهای مجاز) |
 | `/coupon CODE PERCENT [MAX_USES] [MIN_AMOUNT] [DAYS]` | ساخت کوپن (فقط مدیر) |
 | `/admin_referral USER_ID REFERRER یا clear` | تغییر/حذف رابط معرف (فقط مدیر) |
-| `/health` | وضعیت غیرحساس دیتابیس و controller (فقط مدیر) |
+| `/health` | وضعیت غیرحساس دیتابیس، controller و نسخه (فقط مدیر) |
+| `/version` | نمایش شمارهٔ نسخهٔ ربات |
 | `/reports` | دانلود گزارش XLSX/CSV (فقط مدیر) |
 | `/broadcast` | پیام همگانی برای مدیر |
 | `/cancel` | لغو فرم جاری |

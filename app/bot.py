@@ -91,6 +91,7 @@ from .services import (
 )
 from .supervisor import BotSupervisor
 from .traffic import TrafficController
+from .version import APP_VERSION
 from .wireguard import ProvisioningError, build_config, build_wireguard_uri
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -270,6 +271,7 @@ def help_text() -> str:
         "<code>/ticket</code> — ایجاد تیکت پشتیبانی\n"
         "<code>/tickets</code> — تیکت‌های من\n"
         "<code>/health</code> — وضعیت سامانه (مدیر)\n"
+        "<code>/version</code> — شمارهٔ نسخهٔ ربات\n"
         "<code>/reports</code> — گزارش‌های مدیریتی (مدیر)\n"
         "مدیر می‌تواند از <code>/admin</code> وارد پنل تلگرام شود."
     )
@@ -1527,6 +1529,7 @@ async def _health_text() -> str:
         )
     return (
         "🩺 <b>وضعیت سامانه</b>\n"
+        f"نسخه: <code>{esc(status['version'])}</code>\n"
         f"دیتابیس: ✅ متصل ({esc(status['database_engine'])})\n"
         f"Provisioner: <code>{esc(status['provisioner'])}</code>\n"
         f"MikroTik: {'✅ پیکربندی شده' if status['mikrotik_configured'] else '⛔ ناقص'}\n"
@@ -1534,6 +1537,11 @@ async def _health_text() -> str:
         f"Background scheduler: {'✅ در حال اجرا' if status['scheduler'] == 'running' else '⛔ متوقف'}\n"
         f"کاربران: {status['users']} | سرویس فعال: {status['active_services']} | در انتظار: {status['pending_orders']}"
     )
+
+
+@router.message(Command("version"))
+async def version_command(message: Message) -> None:
+    await message.answer(f"نسخهٔ ربات: <code>{esc(APP_VERSION)}</code>")
 
 
 @router.message(Command("health"))
@@ -2752,7 +2760,10 @@ async def main() -> None:
         except NotImplementedError:
             # Windows/event loops without Unix signal support.
             pass
-    logger.info("Starting Telegram bot, traffic controller, and background scheduler")
+    logger.info(
+        "Starting Telegram bot, traffic controller, and background scheduler (version %s)",
+        APP_VERSION,
+    )
     try:
         await supervisor.run()
     finally:
