@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     bank_account_name: str = ""
     bank_description: str = ""
 
+    referral_enabled: bool = True
+    referral_reward_percent: float = 5.0
+    referral_discount_percent: float = 0.0
+
     @field_validator("default_product_price", "mikrotik_server_id", mode="before")
     @classmethod
     def empty_optional_number_is_unset(cls, value):

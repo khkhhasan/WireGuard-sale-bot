@@ -94,7 +94,8 @@ async def test_xlsx_report_contains_real_records_and_no_key_fields():
         assert filename.endswith(".xlsx")
         workbook = load_workbook(io.BytesIO(content), read_only=True)
         assert workbook.sheetnames == [
-            "Orders", "Services", "Transactions", "Users", "Products"
+            "Orders", "Services", "Transactions", "WalletTransactions",
+            "Referrals", "Coupons", "Commissions", "Users", "Products",
         ]
         order_values = list(workbook["Orders"].values)
         assert "ORD-TEST" in order_values[1]

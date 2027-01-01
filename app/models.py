@@ -1,6 +1,16 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from .compat import UTC
@@ -22,6 +32,23 @@ class User(Base):
     full_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_blocked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     wallet_balance: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    phone_number: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    referral_prompted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class Referral(Base):
+    """One immutable referral edge per referred Telegram user."""
+
+    __tablename__ = "referrals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    referrer_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id"), nullable=False, index=True
+    )
+    referred_user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id"), unique=True, nullable=False, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -72,6 +99,19 @@ class Order(Base):
     order_ref: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.telegram_id"), nullable=False, index=True)
     product_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("products.id"), nullable=True)
+    original_amount_toman: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    discount_amount_toman: Mapped[int] = mapped_column(BigInteger, default=0, nullable=True)
+    coupon_id: Mapped[int | None] = mapped_column(
+        ForeignKey("coupons.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    referrer_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id"), nullable=True, index=True
+    )
+    commission_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(128), unique=True, nullable=True, index=True
+    )
+    wallet_used_amount_toman: Mapped[int] = mapped_column(BigInteger, default=0, nullable=True)
     kind: Mapped[str] = mapped_column(String(32), default="purchase", nullable=False)
     payment_method: Mapped[str] = mapped_column(String(32), nullable=False)
     amount_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -81,6 +121,29 @@ class Order(Base):
     receipt_file_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @property
+    def card_amount_toman(self) -> int:
+        """Amount still due by card after an optional wallet deduction."""
+        return max(0, self.amount_toman - (self.wallet_used_amount_toman or 0))
+
+
+class Coupon(Base):
+    """A coupon with atomically reserved and paid usage counters."""
+
+    __tablename__ = "coupons"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    fixed_toman: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    max_uses: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reserved_uses: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    min_amount_toman: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class Service(Base):
@@ -136,6 +199,59 @@ class Transaction(Base):
     amount_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="paid", nullable=False)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class WalletTransaction(Base):
+    """Append-only wallet ledger; User.wallet_balance is only a cached projection.
+
+    Amounts are positive and ``type`` supplies the direction.  The deterministic
+    idempotency key prevents retries from posting the same financial event twice.
+    """
+
+    __tablename__ = "wallet_transactions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id"), nullable=False, index=True
+    )
+    order_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("orders.id"), nullable=True, index=True
+    )
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+    amount_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    balance_after: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    ref_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    ref_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(
+        String(128), unique=True, nullable=False, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class Commission(Base):
+    """A referral commission whose rate and amount are fixed at order creation."""
+
+    __tablename__ = "commissions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    order_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("orders.id"), nullable=False, index=True
+    )
+    beneficiary_user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id"), nullable=False, index=True
+    )
+    type: Mapped[str] = mapped_column(String(32), default="referrer", nullable=False)
+    rate: Mapped[float] = mapped_column(Float, nullable=False)
+    amount_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False, index=True)
+    wallet_transaction_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("wallet_transactions.id"), unique=True, nullable=True
+    )
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

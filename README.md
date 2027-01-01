@@ -29,6 +29,10 @@
 - initialization نسخه‌دار و idempotent schema با جدول `schema_migrations`
 - backup/restore رمزنگاری‌شده و قابل استفاده برای SQLite و PostgreSQL
 - کسر اتمیک موجودی و claim اتمیک سفارش برای کاهش ریسک پرداخت تکراری
+- دفترکل append-only با `WalletTransaction`، موجودی پس از هر سند و کلید idempotency برای جلوگیری از پرداخت تکراری
+- معرف با لینک `/start`، یافتن با `@username` یا شماره موبایل، پاداش معرف و بازگشت به کیف پول خریدار با Snapshot نرخ‌ها
+- کوپن درصد/مبلغ ثابت با رزرو اتمیک ظرفیت، آزادسازی هنگام رد رسید و گزارش مصرف
+- کسر اختیاری کیف پول از سفارش کارت-to-کارت و refund هنگام رد رسید
 - تست‌های خودکار هسته مالی، کلیدها، rollback، reports و backup
 
 ## مهم: مواردی که هنوز کامل نشده‌اند
@@ -39,7 +43,7 @@
 2. مدیریت چند MikroTik، انتقال کاربر، مانیتورینگ ظرفیت و صف شبکه
 3. درگاه پرداخت آنلاین، reconciliation بانکی و outbox مقاوم در برابر crash
 4. مانیتورینگ پیشرفته، امنیت چندسطحی مدیران و outbox مقاوم در برابر crash
-5. سیستم معرف/نمایندگی، آموزش و سایر ماژول‌های بازاریابی
+5. آموزش و سایر ماژول‌های بازاریابی؛ trial accounts و schedulerهای پیشرفته هنوز در فاز بعدی هستند
 6. آزمون lab روی RouterOS واقعی و verification سرویس systemd در VPS هدف
 
 بنابراین فعلاً خرید با `PROVISIONER=none` عمداً مسدود می‌شود؛ هیچ Peer ساختگی یا کانفیگ تقلبی تحویل داده نمی‌شود.
@@ -180,6 +184,14 @@ tail -100 /opt/wireguard-sale-bot/bot.log
 
 فایل `.env` و backup دیتابیس را در chat یا storage عمومی ارسال نکن. اگر `curl` در کانتینر نصب نیست، فایل tarball را با مرورگر دانلود و سپس با `tar` استخراج کن. این دستورها deployment هدف را در workspace اجرا یا تأیید نکرده‌اند.
 
+## Ledger، معرف و کوپن (schema v4)
+
+`User.wallet_balance` فقط یک کش سریع است؛ هر واریز، برداشت، پاداش و refund یک رکورد `WalletTransaction` با `balance_after` و کلید idempotency می‌سازد. موجودی قدیمی هنگام migration به‌صورت `opening_balance` ثبت می‌شود و تاریخچهٔ قدیمی بازنویسی نمی‌شود. خرید، renewal، تأیید رسید، کسر جزئی کارت و refund همه در همان تراکنش با سفارش ثبت می‌شوند.
+
+معرف با `/start REFERRER_ID` یا `/referral @username` ثبت می‌شود. شمارهٔ موبایل با `/my_phone` برای یافتن معرف قابل استفاده است. نرخ پاداش و بازگشت به کیف پول در زمان سفارش snapshot می‌شوند؛ بازگشت buyer یک credit جدید در کیف پول اوست، نه تخفیف مستقیم روی همان سفارش. مدیر می‌تواند نرخ‌ها را در پنل تنظیمات و رابط معرف کاربر را با `/admin_referral` تغییر دهد.
+
+کوپن درصد یا مبلغ ثابت با `/coupon` ساخته می‌شود. ظرفیت کوپن هنگام ساخت سفارش رزرو و هنگام پرداخت قطعی به `used` تبدیل می‌شود؛ رد رسید رزرو را آزاد و refund لازم را ثبت می‌کند. گزارش XLSX شامل برگه‌های `WalletTransactions`، `Referrals`، `Coupons` و `Commissions` است.
+
 ## backup و restore رمزنگاری‌شده
 
 قبل از restore، ربات را متوقف کنید. فایل backup شامل اطلاعات تجاری و تنظیمات حساس است، اما کل payload با `APP_SECRET_KEY` و Fernet رمز می‌شود؛ آن را در chat یا storage عمومی ارسال نکنید.
@@ -192,7 +204,7 @@ python -m app.backup create /secure/backups/wireguard-sale.bin
 python -m app.backup restore /secure/backups/wireguard-sale.bin
 ```
 
-Backup برای SQLite و PostgreSQL یکسان است و تمام جداول تجاری از جمله تیکت‌ها را شامل می‌شود. فرمت فعلی ۲ است و backupهای فرمت ۱ نیز با tables تیکت خالی قابل restore هستند. restore ابتدا format و ساختار همهٔ جداول را اعتبارسنجی می‌کند و در خطا rollback می‌شود.
+Backup برای SQLite و PostgreSQL یکسان است و تمام جداول تجاری از جمله تیکت‌ها، Ledger، معرف‌ها، کوپن‌ها و کمیسیون‌ها را شامل می‌شود. فرمت فعلی ۴ است و backupهای فرمت ۱ تا ۳ نیز با جداول/ستون‌های جدید خالی یا مقدار پیش‌فرض قابل restore هستند. برای backupهای قدیمی، موجودی کش‌شده کاربر یک opening balance در Ledger ثبت می‌شود. restore ابتدا format و ساختار همهٔ جداول را اعتبارسنجی می‌کند و در خطا rollback می‌شود.
 
 ## فعال‌سازی Provisioner
 
@@ -241,12 +253,21 @@ Address pool هر سرور برای تخصیص IP مشتریان همان سرو
 | `/my_services` | سرویس‌های کاربر |
 | `/config SERVICE_REF` | دریافت مجدد فایل کانفیگ |
 | `/renew SERVICE_REF` | تمدید با کیف پول |
-| `/wallet` | موجودی |
+| `/wallet` | موجودی و دسترسی به تاریخچهٔ Ledger |
+| `/wallet_history` | ۲۰ تراکنش آخر کیف پول |
 | `/topup AMOUNT` | درخواست شارژ دستی |
+| `/wallet_buy PRODUCT_ID [CODE]` | خرید با کیف پول و کوپن اختیاری |
+| `/card_buy PRODUCT_ID [CODE]` | سفارش کارت-to-کارت با کوپن اختیاری |
+| `/wallet_pay ORDER_ID AMOUNT` | کسر جزئی کیف پول از سفارش کارت |
+| `/referral REFERRER` | ثبت معرف با آیدی، @username یا شماره |
+| `/my_phone NUMBER` | ثبت شمارهٔ موبایل برای یافتن معرف |
+| `/referrals` | آمار معرفی‌ها و نرخ پاداش |
 | `/receipt ORDER_ID توضیح` | ارسال رسید |
 | `/ticket` | ایجاد تیکت پشتیبانی |
 | `/tickets` | مشاهدهٔ تیکت‌های کاربر |
 | `/admin` | پنل مدیر (فقط IDهای مجاز) |
+| `/coupon CODE PERCENT [MAX_USES] [MIN_AMOUNT] [DAYS]` | ساخت کوپن (فقط مدیر) |
+| `/admin_referral USER_ID REFERRER یا clear` | تغییر/حذف رابط معرف (فقط مدیر) |
 | `/health` | وضعیت غیرحساس دیتابیس و controller (فقط مدیر) |
 | `/reports` | دانلود گزارش XLSX/CSV (فقط مدیر) |
 | `/broadcast` | پیام همگانی برای مدیر |

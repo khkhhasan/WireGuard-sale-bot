@@ -26,6 +26,9 @@ RUNTIME_FIELDS = (
     "bank_card_number",
     "bank_account_name",
     "bank_description",
+    "referral_enabled",
+    "referral_reward_percent",
+    "referral_discount_percent",
 )
 
 SENSITIVE_FIELDS = frozenset({"mikrotik_password", "bank_card_number"})
@@ -49,6 +52,9 @@ EDITABLE_RUNTIME_FIELDS = frozenset(
         "bank_card_number",
         "bank_account_name",
         "bank_description",
+        "referral_enabled",
+        "referral_reward_percent",
+        "referral_discount_percent",
     }
 )
 
@@ -75,7 +81,11 @@ async def get_runtime_settings(session: AsyncSession) -> Settings:
             value = decrypt_setting_value(field, row.value)
             # Empty optional numeric settings mean "not set", rather than
             # being passed to Pydantic as invalid integers.
-            if field in {"default_product_price", "mikrotik_server_id"} and value == "":
+            if field in {
+                "default_product_price", "mikrotik_server_id",
+                "referral_reward_percent", "referral_discount_percent",
+                "referral_enabled",
+            } and value == "":
                 continue
             overrides[field] = value
     # Init values take precedence over .env; unset fields keep their environment
@@ -87,6 +97,8 @@ async def get_runtime_settings(session: AsyncSession) -> Settings:
 async def set_runtime_setting(session: AsyncSession, key: str, value: str) -> Setting:
     if key not in RUNTIME_FIELDS and key != "maintenance":
         raise ValueError("این تنظیم قابل ویرایش نیست.")
+    if key == "referral_enabled" and value:
+        value = "true" if value.lower() in {"true", "1", "yes", "on"} else "false"
     row = await session.get(Setting, key)
     stored_value = encrypt_setting_value(key, value)
     if row is None:

@@ -4,7 +4,7 @@ import html
 import ipaddress
 import logging
 import signal
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -33,17 +33,27 @@ from .keyboards import (
     tickets_keyboard,
     users_keyboard,
 )
+from .ledger import get_ledger_balance, list_wallet_transactions
 from .models import (
     AuditLog,
+    Coupon,
     MikroTikServer,
     Order,
     Product,
+    Referral,
     Service,
     Setting,
     Ticket,
     TicketMessage,
     User,
     utcnow,
+)
+from .referral import (
+    clear_referrer,
+    get_referrer_id,
+    referral_rates,
+    set_own_phone,
+    set_referrer,
 )
 from .reports import ReportError, build_report
 from .runtime import (
@@ -57,6 +67,7 @@ from .runtime import (
 from .services import (
     BusinessError,
     adjust_wallet,
+    apply_wallet_deduction,
     approve_order,
     automatic_product_defaults,
     check_mikrotik_connection,
@@ -64,6 +75,7 @@ from .services import (
     close_ticket,
     create_automatic_product,
     create_card_order,
+    create_coupon,
     create_mikrotik_server,
     create_ticket,
     create_topup_order,
@@ -106,6 +118,15 @@ def is_admin(user_id: int) -> bool:
 
 def esc(value) -> str:
     return html.escape(str(value if value is not None else ""))
+
+
+def callback_idempotency(prefix: str, callback: CallbackQuery) -> str:
+    """Build a stable retry key, also tolerating lightweight test messages."""
+    message = callback.message
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", getattr(message, "chat_id", 0))
+    message_id = getattr(message, "message_id", getattr(message, "chat_id", 0))
+    return f"{prefix}:{callback.from_user.id}:{chat_id}:{message_id}"
 
 
 def format_datetime(value: datetime | None) -> str:
@@ -169,7 +190,9 @@ async def notify_admins(bot: Bot, text: str) -> None:
 def payment_instructions(order: Order, details: dict[str, str]) -> str:
     return (
         f"🧾 سفارش <b>{esc(order.order_ref)}</b> با شناسه <b>{order.id}</b> ایجاد شد.\n"
-        f"مبلغ: <b>{order.amount_toman:,} تومان</b>\n\n"
+        f"مبلغ: <b>{order.amount_toman:,} تومان</b>\n"
+        f"پرداخت با کیف پول: {order.wallet_used_amount_toman or 0:,} | "
+        f"باقی‌مانده کارت: <b>{order.card_amount_toman:,} تومان</b>\n\n"
         f"💳 کارت: {esc(details['card'] or 'توسط مدیر تنظیم نشده')}\n"
         f"🏦 نام: {esc(details['account'] or 'توسط مدیر تنظیم نشده')}\n"
         f"📝 {esc(details['description'])}\n\n"
@@ -185,10 +208,17 @@ def payment_instructions(order: Order, details: dict[str, str]) -> str:
 
 @router.message(CommandStart())
 @router.message(Command("menu"))
-async def start_handler(message: Message) -> None:
+async def start_handler(message: Message, command: CommandObject) -> None:
     if message.from_user is None:
         return
     user = await ensure_user(message.from_user)
+    if command.args and command.command == "start":
+        try:
+            async with SessionLocal() as session:
+                await set_referrer(session, user.telegram_id, command.args.strip())
+                await session.commit()
+        except BusinessError as exc:
+            await message.answer(f"❌ {esc(exc)}")
     if user.is_blocked:
         await message.answer("حساب شما مسدود شده است. با پشتیبانی تماس بگیرید.")
         return
@@ -231,12 +261,109 @@ def help_text() -> str:
         "<code>/renew SERVICE_REF</code> — تمدید با کیف پول\n"
         "<code>/wallet</code> — موجودی کیف پول\n"
         "<code>/topup AMOUNT</code> — درخواست افزایش موجودی\n"
+        "<code>/wallet_history</code> — تاریخچه دفترکل کیف پول\n"
+        "<code>/referral REFERRER</code> — ثبت معرف با آیدی یا @username\n"
+        "<code>/my_phone NUMBER</code> — ثبت شماره برای یافتن معرف\n"
         "<code>/receipt ORDER_ID توضیح</code> — ارسال رسید\n"
         "<code>/ticket</code> — ایجاد تیکت پشتیبانی\n"
         "<code>/tickets</code> — تیکت‌های من\n"
         "<code>/health</code> — وضعیت سامانه (مدیر)\n"
         "<code>/reports</code> — گزارش‌های مدیریتی (مدیر)\n"
         "مدیر می‌تواند از <code>/admin</code> وارد پنل تلگرام شود."
+    )
+
+
+@router.message(Command("referral"))
+async def referral_command(message: Message, command: CommandObject) -> None:
+    """Register a referrer by Telegram ID, @username, or saved phone number."""
+    await ensure_user(message.from_user)
+    if not command.args:
+        async with SessionLocal() as session:
+            referrer_id = await get_referrer_id(session, message.from_user.id)
+        if referrer_id:
+            await message.answer(f"معرف شما: <code>{referrer_id}</code>")
+        else:
+            await message.answer(
+                "فرمت: <code>/referral REFERRER_ID</code> یا "
+                "<code>/referral @username</code>. "
+                "لینک دعوت: <code>/start REFERRER_ID</code>"
+            )
+        return
+    try:
+        async with SessionLocal() as session:
+            await set_referrer(session, message.from_user.id, command.args.strip())
+            await session.commit()
+        await message.answer("✅ معرف شما ثبت شد.")
+    except BusinessError as exc:
+        await message.answer(f"❌ {esc(exc)}")
+
+
+@router.message(Command("admin_referral"))
+async def admin_referral_command(message: Message, command: CommandObject) -> None:
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ دسترسی ندارید.")
+        return
+    parts = command.args.split(maxsplit=1) if command.args else []
+    if len(parts) != 2:
+        await message.answer(
+            "فرمت: <code>/admin_referral USER_ID REFERRER_ID</code> یا "
+            "<code>/admin_referral USER_ID clear</code>"
+        )
+        return
+    try:
+        user_id = int(parts[0])
+        async with SessionLocal() as session:
+            if parts[1].lower() == "clear":
+                await clear_referrer(session, user_id, admin_id=message.from_user.id)
+            else:
+                await set_referrer(
+                    session,
+                    user_id,
+                    parts[1],
+                    admin_id=message.from_user.id,
+                    allow_change=True,
+                )
+            await session.commit()
+        await message.answer("✅ رابط معرف کاربر به‌روز شد.")
+    except (ValueError, BusinessError) as exc:
+        await message.answer(f"❌ {esc(exc) if isinstance(exc, BusinessError) else 'شناسه کاربر معتبر نیست.'}")
+
+
+@router.message(Command("my_phone"))
+async def my_phone_command(message: Message, command: CommandObject) -> None:
+    await ensure_user(message.from_user)
+    if not command.args:
+        await message.answer("فرمت: <code>/my_phone 09123456789</code>")
+        return
+    try:
+        async with SessionLocal() as session:
+            user = await set_own_phone(session, message.from_user.id, command.args.strip())
+            await session.commit()
+        await message.answer(f"✅ شماره ذخیره شد: <code>{esc(user.phone_number)}</code>")
+    except BusinessError as exc:
+        await message.answer(f"❌ {esc(exc)}")
+
+
+@router.message(Command("referrals"))
+async def referrals_command(message: Message) -> None:
+    async with SessionLocal() as session:
+        referred = await session.scalar(
+            select(func.count()).select_from(Referral).where(
+                Referral.referrer_id == message.from_user.id
+            )
+        )
+        paid = await session.scalar(
+            select(func.count()).select_from(Order).where(
+                Order.referrer_id == message.from_user.id,
+                Order.status == "paid",
+                Order.product_id.is_not(None),
+            )
+        )
+        rates = await referral_rates(session)
+    await message.answer(
+        f"🎁 معرفی‌های شما: <b>{referred or 0}</b>\n"
+        f"سفارش‌های پرداختی معرفی‌شده: <b>{paid or 0}</b>\n"
+        f"پاداش معرف: <b>{rates['reward_percent']}%</b>"
     )
 
 
@@ -253,6 +380,77 @@ async def show_product_list(message: Message) -> None:
 @router.message(Command("buy"))
 async def buy_command(message: Message) -> None:
     await show_product_list(message)
+
+
+@router.message(Command("wallet_buy"))
+async def wallet_buy_command(message: Message, command: CommandObject) -> None:
+    """Buy with an optional coupon: /wallet_buy PRODUCT_ID [CODE]."""
+    parts = command.args.split() if command.args else []
+    if not 1 <= len(parts) <= 2:
+        await message.answer("فرمت: <code>/wallet_buy PRODUCT_ID [CODE]</code>")
+        return
+    try:
+        product_id = int(parts[0])
+        await ensure_user(message.from_user)
+        async with SessionLocal() as session:
+            service = await wallet_purchase(
+                session,
+                message.from_user.id,
+                product_id,
+                coupon_code=parts[1] if len(parts) == 2 else None,
+                idempotency_key=(
+                    f"wallet_buy:{message.from_user.id}:{message.chat.id}:{message.id}"
+                ),
+            )
+    except (ValueError, BusinessError) as exc:
+        await message.answer(f"❌ {esc(exc) if isinstance(exc, BusinessError) else 'شناسه محصول معتبر نیست.'}")
+        return
+    except ProvisioningError:
+        await message.answer("❌ پروویژنینگ ناموفق بود؛ عملیات مالی بازگردانده شد.")
+        return
+    except Exception as exc:  # noqa: BLE001 - never expose provisioner payloads
+        logger.warning("Wallet command purchase failed (%s)", type(exc).__name__)
+        await message.answer("❌ خرید با خطا مواجه شد؛ مبلغ کسر نشده یا عملیات بررسی شد.")
+        return
+
+    try:
+        await send_config(message.bot, service, owner_id=message.from_user.id)
+    except Exception as exc:  # noqa: BLE001 - purchase is already committed
+        logger.warning("Could not deliver wallet command config (%s)", type(exc).__name__)
+        await message.answer(
+            "❌ خرید ثبت شد اما ارسال کانفیگ ناموفق بود؛ از «سرویس‌های من» دوباره تلاش کنید."
+        )
+        return
+    await message.answer(
+        f"✅ خرید موفق شد. شناسه سرویس: <code>{esc(service.service_ref)}</code>"
+    )
+
+
+@router.message(Command("card_buy"))
+async def card_buy_command(message: Message, command: CommandObject) -> None:
+    """Create a card order with an optional coupon."""
+    parts = command.args.split() if command.args else []
+    if not 1 <= len(parts) <= 2:
+        await message.answer("فرمت: <code>/card_buy PRODUCT_ID [CODE]</code>")
+        return
+    try:
+        product_id = int(parts[0])
+        await ensure_user(message.from_user)
+        async with SessionLocal() as session:
+            order = await create_card_order(
+                session,
+                message.from_user.id,
+                product_id,
+                coupon_code=parts[1] if len(parts) == 2 else None,
+                idempotency_key=(
+                    f"card_buy:{message.from_user.id}:{message.chat.id}:{message.id}"
+                ),
+            )
+            details = await bank_details(session)
+        await message.answer(payment_instructions(order, details))
+        await notify_admins(message.bot, f"🧾 سفارش جدید #{order.id} در انتظار بررسی است.")
+    except (ValueError, BusinessError) as exc:
+        await message.answer(f"❌ {esc(exc) if isinstance(exc, BusinessError) else 'شناسه محصول معتبر نیست.'}")
 
 
 @router.callback_query(F.data == "buy:list")
@@ -298,7 +496,10 @@ async def wallet_buy_callback(callback: CallbackQuery) -> None:
         await ensure_user(callback.from_user)
         async with SessionLocal() as session:
             service = await wallet_purchase(
-                session, callback.from_user.id, product_id
+                session,
+                callback.from_user.id,
+                product_id,
+                idempotency_key=callback_idempotency("wallet_callback", callback),
             )
     except BusinessError as exc:
         await callback.message.answer(f"❌ {esc(exc)}")
@@ -346,7 +547,12 @@ async def card_buy_callback(callback: CallbackQuery) -> None:
     try:
         await ensure_user(callback.from_user)
         async with SessionLocal() as session:
-            order = await create_card_order(session, callback.from_user.id, product_id)
+            order = await create_card_order(
+                session,
+                callback.from_user.id,
+                product_id,
+                idempotency_key=callback_idempotency("card_callback", callback),
+            )
             details = await bank_details(session)
         await callback.message.answer(payment_instructions(order, details))
         await notify_admins(callback.bot, f"🧾 سفارش جدید #{order.id} در انتظار بررسی است.")
@@ -368,10 +574,18 @@ async def wallet_handler(event: Message | CallbackQuery) -> None:
         message = event
         telegram_user = event.from_user
     user = await ensure_user(telegram_user)
+    async with SessionLocal() as session:
+        # Read-only display: never overwrite a concurrently changing cache.
+        balance = await get_ledger_balance(session, user.telegram_id)
     await message.answer(
-        f"👛 موجودی کیف پول: <b>{user.wallet_balance:,} تومان</b>\n"
+        f"👛 موجودی کیف پول: <b>{balance:,} تومان</b>\n"
         "برای افزایش موجودی از <code>/topup AMOUNT</code> استفاده کنید.",
-        reply_markup=markup([[button("💳 افزایش موجودی", "wallet:topup_help")], back_row()]),
+        reply_markup=markup([
+            [button("💳 افزایش موجودی", "wallet:topup_help")],
+            [button("🧾 تاریخچه کیف پول", "wallet:history")],
+            [button("🎁 معرف و پورسانت", "referral:show")],
+            back_row(),
+        ]),
     )
 
 
@@ -379,6 +593,48 @@ async def wallet_handler(event: Message | CallbackQuery) -> None:
 async def topup_help_callback(callback: CallbackQuery) -> None:
     await callback.answer()
     await callback.message.answer("برای درخواست افزایش موجودی بنویسید:\n<code>/topup 100000</code>")
+
+
+@router.message(Command("wallet_history"))
+@router.callback_query(F.data == "wallet:history")
+async def wallet_history_handler(event: Message | CallbackQuery) -> None:
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+        message = event.message
+        user_id = event.from_user.id
+    else:
+        message = event
+        user_id = event.from_user.id
+    await ensure_user(event.from_user)
+    async with SessionLocal() as session:
+        entries = await list_wallet_transactions(session, user_id, limit=20)
+    if not entries:
+        await message.answer("هنوز تراکنش کیف پول ثبت نشده است.")
+        return
+    lines = ["🧾 <b>تاریخچه کیف پول</b>"]
+    for entry in entries:
+        sign = "+" if entry.type == "credit" else "−"
+        lines.append(
+            f"{sign}<b>{entry.amount_toman:,}</b> تومان | موجودی: "
+            f"<b>{entry.balance_after:,}</b><br><small>{esc(entry.kind)} · "
+            f"{format_datetime(entry.created_at)}</small>"
+        )
+    await message.answer("\n".join(lines), reply_markup=markup([back_row("wallet:show")]))
+
+
+@router.callback_query(F.data == "referral:show")
+async def referral_show_callback(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await ensure_user(callback.from_user)
+    async with SessionLocal() as session:
+        referrer_id = await get_referrer_id(session, callback.from_user.id)
+        rates = await referral_rates(session)
+    await callback.message.answer(
+        f"🎁 وضعیت معرف: <code>{referrer_id or 'ثبت نشده'}</code>\n"
+        f"پاداش معرف: <b>{rates['reward_percent']}%</b>\n"
+        "برای ثبت معرف از <code>/referral @username</code> استفاده کنید.",
+        reply_markup=markup([back_row("wallet:show")]),
+    )
 
 
 @router.message(Command("topup"))
@@ -390,7 +646,12 @@ async def topup_command(message: Message, command: CommandObject) -> None:
         amount = int(command.args.strip())
         await ensure_user(message.from_user)
         async with SessionLocal() as session:
-            order = await create_topup_order(session, message.from_user.id, amount)
+            order = await create_topup_order(
+                session,
+                message.from_user.id,
+                amount,
+                idempotency_key=f"topup:{message.from_user.id}:{message.chat.id}:{message.id}",
+            )
             details = await bank_details(session)
         await message.answer(payment_instructions(order, details))
         await notify_admins(message.bot, f"💰 درخواست شارژ #{order.id} به مبلغ {amount:,} تومان.")
@@ -431,6 +692,27 @@ async def receipt_command(message: Message, command: CommandObject) -> None:
         await session.commit()
     await message.answer("✅ رسید ثبت شد و برای مدیر ارسال شد.")
     await notify_admins(message.bot, f"📎 رسید جدید برای سفارش #{order.id} ثبت شد.")
+
+
+@router.message(Command("wallet_pay"))
+async def wallet_pay_command(message: Message, command: CommandObject) -> None:
+    """Pay part of a pending card order from wallet: /wallet_pay ORDER_ID AMOUNT."""
+    parts = command.args.split() if command.args else []
+    if len(parts) != 2:
+        await message.answer("فرمت: <code>/wallet_pay ORDER_ID AMOUNT</code>")
+        return
+    try:
+        order_id, amount = int(parts[0]), int(parts[1])
+        async with SessionLocal() as session:
+            order = await apply_wallet_deduction(
+                session, order_id, amount, user_id=message.from_user.id
+            )
+        await message.answer(
+            f"✅ {amount:,} تومان از کیف پول کسر شد. "
+            f"باقی‌مانده کارت: <b>{order.card_amount_toman:,} تومان</b>."
+        )
+    except (ValueError, BusinessError) as exc:
+        await message.answer(f"❌ {esc(exc) if isinstance(exc, BusinessError) else 'مقادیر معتبر نیست.'}")
 
 
 async def show_services(message: Message, user_id: int) -> None:
@@ -587,10 +869,14 @@ async def config_command(message: Message, command: CommandObject) -> None:
             await message.answer("❌ ساخت کانفیگ با خطا مواجه شد.")
 
 
-async def renew_from_message(message: Message, user_id: int, service_ref: str) -> None:
+async def renew_from_message(
+    message: Message, user_id: int, service_ref: str, idempotency_key: str | None = None
+) -> None:
     try:
         async with SessionLocal() as session:
-            service = await renew_service(session, user_id, service_ref)
+            service = await renew_service(
+                session, user_id, service_ref, idempotency_key=idempotency_key
+            )
         await message.answer(
             f"✅ تمدید موفق شد.\nشناسه: <code>{esc(service.service_ref)}</code>\n"
             f"انقضای جدید: {format_datetime(service.expires_at)}"
@@ -607,7 +893,14 @@ async def renew_command(message: Message, command: CommandObject) -> None:
     if not command.args:
         await message.answer("فرمت: <code>/renew SERVICE_REF</code>")
         return
-    await renew_from_message(message, message.from_user.id, command.args.strip())
+    await renew_from_message(
+        message,
+        message.from_user.id,
+        command.args.strip(),
+        idempotency_key=(
+            f"renew:{message.from_user.id}:{message.chat.id}:{message.id}"
+        ),
+    )
 
 
 @router.callback_query(F.data.startswith("service:renew:"))
@@ -620,7 +913,12 @@ async def service_renew_callback(callback: CallbackQuery) -> None:
             await callback.message.answer("سرویس یافت نشد.")
             return
         ref = service.service_ref
-    await renew_from_message(callback.message, callback.from_user.id, ref)
+    await renew_from_message(
+        callback.message,
+        callback.from_user.id,
+        ref,
+        idempotency_key=callback_idempotency("renew_callback", callback),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1472,7 +1770,11 @@ async def order_details(session, order: Order) -> tuple[str, User | None, Produc
         f"🧾 سفارش #{order.id} · <code>{esc(order.order_ref)}</code>\n"
         f"نوع: {esc(order.kind)} | روش: {esc(order.payment_method)}\n"
         f"کاربر: <code>{order.user_id}</code> | محصول: {esc(product.name if product else 'شارژ کیف پول')}\n"
-        f"مبلغ: <b>{order.amount_toman:,} تومان</b> | وضعیت: <b>{esc(order.status)}</b>\n"
+        f"مبلغ نهایی: <b>{order.amount_toman:,} تومان</b> | وضعیت: <b>{esc(order.status)}</b>\n"
+        f"قیمت اصلی: {order.original_amount_toman or order.amount_toman:,} | تخفیف: "
+        f"{order.discount_amount_toman or 0:,}\n"
+        f"پرداخت با کیف پول: {order.wallet_used_amount_toman or 0:,} | "
+        f"باقی‌مانده کارت: {order.card_amount_toman:,}\n"
         f"رسید: {esc(receipt)}\n"
         f"توضیح مدیر: {esc(order.admin_note or '—')}"
     )
@@ -1672,10 +1974,11 @@ async def admin_user_callback(callback: CallbackQuery) -> None:
         services_count = await session.scalar(
             select(func.count()).select_from(Service).where(Service.user_id == user_id)
         )
+        balance = await get_ledger_balance(session, user_id)
     text = (
         f"👤 <code>{user.telegram_id}</code>\n"
         f"یوزرنیم: {esc(user.username or '—')} | نام: {esc(user.full_name or '—')}\n"
-        f"موجودی: <b>{user.wallet_balance:,} تومان</b> | سرویس‌ها: {services_count or 0}\n"
+        f"موجودی: <b>{balance:,} تومان</b> | سرویس‌ها: {services_count or 0}\n"
         f"وضعیت: {'مسدود' if user.is_blocked else 'فعال'}"
     )
     keyboard = markup([
@@ -1745,9 +2048,117 @@ async def admin_settings_callback(callback: CallbackQuery) -> None:
         [button("📡 تنظیمات MikroTik", "admin:settings:mikrotik")],
         [button("تغییر حالت تعمیرات", "admin:settings:toggle_maintenance")],
         [button("ویرایش اطلاعات کارت", "admin:settings:edit_bank")],
+        [button("🎁 تنظیمات معرف و پورسانت", "admin:settings:referral")],
+        [button("🎟 کوپن‌های تخفیف", "admin:coupons")],
         back_row("admin:open"),
     ])
     await edit_or_answer(callback, text, keyboard)
+
+
+@router.callback_query(F.data == "admin:settings:referral")
+async def admin_referral_settings_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        rates = await referral_rates(session)
+    await edit_or_answer(
+        callback,
+        "🎁 <b>تنظیمات معرف</b>\n"
+        f"وضعیت: {'فعال' if rates['enabled'] else 'غیرفعال'}\n"
+        f"پاداش معرف: <b>{rates['reward_percent']}%</b>\n"
+        f"بازگشت به کیف پول خریدار: <b>{rates['discount_percent']}%</b>",
+        markup([
+            [button("تغییر وضعیت", "admin:settings:edit:referral_enabled")],
+            [
+                button("درصد پاداش", "admin:settings:edit:referral_reward_percent"),
+                button("درصد بازگشت", "admin:settings:edit:referral_discount_percent"),
+            ],
+            back_row("admin:settings"),
+        ]),
+    )
+
+
+@router.callback_query(F.data == "admin:coupons")
+async def admin_coupons_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        coupons = list((await session.scalars(
+            select(Coupon).order_by(Coupon.id.desc()).limit(30)
+        )).all())
+    if not coupons:
+        text = "🎟 هنوز کوپنی ساخته نشده است."
+    else:
+        text = "🎟 <b>کوپن‌های تخفیف</b>\n" + "\n".join(
+            f"<code>{esc(coupon.code)}</code> | {coupon.percent or coupon.fixed_toman}"
+            f"{'٪' if coupon.percent else ' تومان'} | مصرف: {coupon.used} | "
+            f"رزرو: {coupon.reserved_uses}"
+            for coupon in coupons
+        )
+    await edit_or_answer(
+        callback,
+        text,
+        markup([
+            [button("➕ ساخت کوپن", "admin:coupon_help")],
+            back_row("admin:settings"),
+        ]),
+    )
+
+
+@router.callback_query(F.data == "admin:coupon_help")
+async def admin_coupon_help_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    await callback.message.answer(
+        "ساخت کوپن: <code>/coupon CODE PERCENT [MAX_USES] [MIN_AMOUNT] [DAYS]</code>\n"
+        "مثال: <code>/coupon WELCOME10 10 100 50000 30</code>\n"
+        "برای مبلغ ثابت: <code>/coupon SAVE1000 FIXED:1000</code>"
+    )
+
+
+@router.message(Command("coupon"))
+async def coupon_create_command(message: Message, command: CommandObject) -> None:
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ دسترسی ندارید.")
+        return
+    parts = command.args.split() if command.args else []
+    if len(parts) < 2 or len(parts) > 5:
+        await message.answer(
+            "فرمت: <code>/coupon CODE PERCENT [MAX_USES] [MIN_AMOUNT] [DAYS]</code>"
+        )
+        return
+    try:
+        if parts[1].upper().startswith("FIXED:"):
+            percent = 0.0
+            fixed = int(parts[1].split(":", 1)[1])
+        else:
+            percent = float(parts[1])
+            fixed = 0
+        max_uses = int(parts[2]) if len(parts) > 2 else 0
+        minimum = int(parts[3]) if len(parts) > 3 else 0
+        expiry = (
+            utcnow() + timedelta(days=int(parts[4])) if len(parts) > 4 else None
+        )
+        async with SessionLocal() as session:
+            coupon = await create_coupon(
+                session,
+                message.from_user.id,
+                parts[0],
+                percent=percent,
+                fixed_toman=fixed,
+                max_uses=max_uses,
+                min_amount_toman=minimum,
+                expires_at=expiry,
+            )
+        await message.answer(f"✅ کوپن <code>{esc(coupon.code)}</code> ساخته شد.")
+    except (ValueError, BusinessError) as exc:
+        await message.answer(f"❌ {esc(exc) if isinstance(exc, BusinessError) else 'مقادیر کوپن معتبر نیست.'}")
 
 
 @router.callback_query(F.data == "admin:settings:toggle_maintenance")
@@ -2208,6 +2619,16 @@ async def runtime_setting_value_handler(message: Message, state: FSMContext) -> 
             price = int(value)
             if price < 0:
                 raise ValueError
+        if key in {"referral_reward_percent", "referral_discount_percent"} and value:
+            percent = float(value)
+            if not 0 <= percent <= 100:
+                raise ValueError
+        if (
+            key == "referral_enabled"
+            and value
+            and value.lower() not in {"true", "false", "1", "0", "yes", "no", "on", "off"}
+        ):
+            raise ValueError
         if key == "wireguard_endpoint" and value:
             validate_product_endpoint(value)
         if key == "wireguard_server_public_key" and value:

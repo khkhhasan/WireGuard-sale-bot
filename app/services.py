@@ -6,11 +6,16 @@ import logging
 from datetime import datetime, timedelta
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .compat import UTC
+from .errors import BusinessError
+from .ledger import change_wallet, ensure_opening_balance
 from .models import (
     AuditLog,
+    Commission,
+    Coupon,
     MikroTikServer,
     Order,
     Product,
@@ -20,8 +25,10 @@ from .models import (
     TicketMessage,
     Transaction,
     User,
+    WalletTransaction,
     utcnow,
 )
+from .referral import get_referrer_id, referral_rates
 from .runtime import (
     get_active_mikrotik_server,
     get_provisioner_for_product,
@@ -39,10 +46,6 @@ from .security import (
 from .wireguard import PeerSpec, Provisioner, get_provisioner
 
 logger = logging.getLogger(__name__)
-
-
-class BusinessError(RuntimeError):
-    pass
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -64,6 +67,7 @@ async def get_or_create_user(session: AsyncSession, telegram_user) -> User:
         user.username = getattr(telegram_user, "username", None)
         user.full_name = getattr(telegram_user, "full_name", None)
     await session.flush()
+    await ensure_opening_balance(session, user)
     return user
 
 
@@ -457,24 +461,306 @@ async def _rollback_and_revoke(session: AsyncSession, provisioner: Provisioner, 
             logger.warning("Could not revoke peer after rollback (%s)", type(exc).__name__)
 
 
-async def create_card_order(session: AsyncSession, user_id: int, product_id: int) -> Order:
-    user = _validate_user(await session.get(User, user_id))
-    product = _validate_product(await session.get(Product, product_id))
+async def _existing_order(session: AsyncSession, key: str | None) -> Order | None:
+    if not key:
+        return None
+    if len(key) > 128:
+        raise BusinessError("Order idempotency key is too long.")
+    return await session.scalar(select(Order).where(Order.idempotency_key == key))
+
+
+async def _reserve_coupon(
+    session: AsyncSession, code: str | None, original_amount: int
+) -> tuple[Coupon | None, int, int]:
+    if not code or not code.strip():
+        return None, original_amount, 0
+    coupon = await session.scalar(
+        select(Coupon).where(Coupon.code == code.strip().upper())
+    )
+    if coupon is None or not coupon.is_active:
+        raise BusinessError("Invalid or inactive coupon code.")
+    if coupon.expires_at is not None and _as_utc(coupon.expires_at) <= utcnow():
+        raise BusinessError("This coupon has expired.")
+    if original_amount < (coupon.min_amount_toman or 0):
+        raise BusinessError("The order does not meet the coupon minimum amount.")
+    percent = float(coupon.percent or 0)
+    fixed = int(coupon.fixed_toman or 0)
+    if not 0 <= percent <= 100 or fixed < 0:
+        raise BusinessError("Coupon configuration is invalid.")
+    discount = int(original_amount * percent / 100) if percent else fixed
+    discount = min(max(0, discount), original_amount)
+    conditions = [Coupon.id == coupon.id, Coupon.is_active.is_(True)]
+    if coupon.max_uses > 0:
+        conditions.append(Coupon.used + Coupon.reserved_uses < Coupon.max_uses)
+    # Reserving at order creation prevents two pending card orders from
+    # consuming the same last use.  Rejection releases the reservation.
+    result = await session.execute(
+        update(Coupon)
+        .where(*conditions)
+        .values(reserved_uses=Coupon.reserved_uses + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise BusinessError("This coupon has reached its usage limit.")
+    await session.refresh(coupon)
+    return coupon, original_amount - discount, discount
+
+
+async def _new_product_order(
+    session: AsyncSession,
+    user: User,
+    product: Product,
+    *,
+    kind: str,
+    payment_method: str,
+    coupon_code: str | None = None,
+    idempotency_key: str | None = None,
+    status: str = "pending",
+) -> Order:
+    original = int(product.price_toman)
+    coupon, amount, discount = await _reserve_coupon(
+        session, coupon_code, original
+    )
+    referrer_id = await get_referrer_id(session, user.telegram_id)
+    rates = await referral_rates(session)
+    reward_percent = float(rates["reward_percent"]) if referrer_id else 0.0
+    discount_percent = float(rates["discount_percent"]) if referrer_id else 0.0
+    referral_discount = min(
+        int(amount * discount_percent / 100), amount
+    ) if discount_percent else 0
+    snapshot = {
+        "original_price": original,
+        "discount": discount,
+        "coupon_code": coupon.code if coupon else None,
+        "referrer_id": referrer_id,
+        "referral_reward_percent": reward_percent,
+        "referral_discount_percent": discount_percent,
+        "referral_discount_amount": referral_discount,
+        "is_renewal": kind == "renewal",
+    }
     order = Order(
-        order_ref=new_reference("ORD"),
+        order_ref=new_reference("ORD" if kind == "purchase" else "REN"),
         user_id=user.telegram_id,
         product_id=product.id,
-        kind="purchase",
-        payment_method="card",
-        amount_toman=product.price_toman,
-        status="pending",
+        original_amount_toman=original,
+        discount_amount_toman=discount,
+        coupon_id=coupon.id if coupon else None,
+        referrer_id=referrer_id,
+        commission_snapshot=snapshot,
+        idempotency_key=idempotency_key,
+        wallet_used_amount_toman=0,
+        kind=kind,
+        payment_method=payment_method,
+        amount_toman=amount,
+        status=status,
     )
     session.add(order)
-    await session.commit()
+    await session.flush()
+    if referrer_id and reward_percent > 0 and amount > 0:
+        session.add(Commission(
+            order_id=order.id,
+            beneficiary_user_id=referrer_id,
+            type="referrer",
+            rate=reward_percent,
+            amount_toman=int(amount * reward_percent / 100),
+            status="pending",
+        ))
+    await session.flush()
     return order
 
 
-async def create_topup_order(session: AsyncSession, user_id: int, amount_toman: int) -> Order:
+async def _finalize_coupon(session: AsyncSession, order: Order) -> None:
+    if order.coupon_id is None:
+        return
+    result = await session.execute(
+        update(Coupon)
+        .where(Coupon.id == order.coupon_id, Coupon.reserved_uses > 0)
+        .values(
+            reserved_uses=Coupon.reserved_uses - 1,
+            used=Coupon.used + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise BusinessError("Coupon reservation is invalid; order was not paid.")
+    coupon = await session.get(Coupon, order.coupon_id)
+    if coupon is not None:
+        await session.refresh(coupon)
+
+
+async def _release_coupon(session: AsyncSession, order: Order) -> None:
+    if order.coupon_id is None:
+        return
+    result = await session.execute(
+        update(Coupon)
+        .where(Coupon.id == order.coupon_id, Coupon.reserved_uses > 0)
+        .values(reserved_uses=Coupon.reserved_uses - 1)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 1:
+        coupon = await session.get(Coupon, order.coupon_id)
+        if coupon is not None:
+            await session.refresh(coupon)
+
+
+async def _settle_rewards(session: AsyncSession, order: Order) -> None:
+    """Credit buyer cashback and pay snapshotted referral commissions once."""
+    snapshot = order.commission_snapshot or {}
+    discount = int(snapshot.get("referral_discount_amount") or 0)
+    if discount > 0:
+        await change_wallet(
+            session,
+            order.user_id,
+            discount,
+            kind="referral_discount",
+            ref_type="referral",
+            ref_id=order.id,
+            order_id=order.id,
+            note="Referral wallet cashback after successful payment",
+            idempotency_key=f"referral_discount:{order.id}:{order.user_id}",
+        )
+    result = await session.execute(
+        select(Commission).where(
+            Commission.order_id == order.id,
+            Commission.status == "pending",
+        )
+    )
+    for commission in result.scalars():
+        if commission.amount_toman <= 0:
+            commission.status = "paid"
+            commission.paid_at = utcnow()
+            continue
+        entry = await change_wallet(
+            session,
+            commission.beneficiary_user_id,
+            commission.amount_toman,
+            kind="referral_commission",
+            ref_type="commission",
+            ref_id=order.id,
+            order_id=order.id,
+            note="Referral commission from a paid order",
+            idempotency_key=f"commission:{commission.id}",
+        )
+        commission.status = "paid"
+        commission.paid_at = utcnow()
+        commission.wallet_transaction_id = entry.id
+    await session.flush()
+
+
+async def create_coupon(
+    session: AsyncSession,
+    admin_id: int,
+    code: str,
+    *,
+    percent: float = 0,
+    fixed_toman: int = 0,
+    max_uses: int = 0,
+    min_amount_toman: int = 0,
+    expires_at: datetime | None = None,
+) -> Coupon:
+    code = code.strip().upper()
+    if not 3 <= len(code) <= 40 or not code.replace("-", "").replace("_", "").isalnum():
+        raise BusinessError("Coupon code must contain 3 to 40 letters, numbers, - or _.")
+    percent = float(percent)
+    fixed_toman = int(fixed_toman)
+    max_uses = int(max_uses)
+    min_amount_toman = int(min_amount_toman)
+    if not 0 <= percent <= 100 or fixed_toman < 0:
+        raise BusinessError("Coupon percent/fixed amount is invalid.")
+    if percent and fixed_toman:
+        raise BusinessError("Choose either percent or fixed discount, not both.")
+    if max_uses < 0 or min_amount_toman < 0:
+        raise BusinessError("Coupon limits cannot be negative.")
+    if expires_at is not None and _as_utc(expires_at) <= utcnow():
+        raise BusinessError("Coupon expiry must be in the future.")
+    coupon = Coupon(
+        code=code,
+        percent=percent,
+        fixed_toman=fixed_toman,
+        max_uses=max_uses,
+        min_amount_toman=min_amount_toman,
+        expires_at=expires_at,
+        is_active=True,
+    )
+    try:
+        session.add(coupon)
+        await session.flush()
+        session.add(AuditLog(
+            admin_id=admin_id,
+            action="create_coupon",
+            target=str(coupon.id),
+            details=f"code={code}; percent={percent}; fixed={fixed_toman}",
+        ))
+        await session.commit()
+        return coupon
+    except Exception:
+        await session.rollback()
+        raise
+
+
+async def create_card_order(
+    session: AsyncSession,
+    user_id: int,
+    product_id: int,
+    coupon_code: str | None = None,
+    idempotency_key: str | None = None,
+) -> Order:
+    existing = await _existing_order(session, idempotency_key)
+    if existing is not None:
+        if existing.user_id != user_id:
+            raise BusinessError("Order idempotency key belongs to another user.")
+        if (
+            existing.kind != "purchase"
+            or existing.payment_method != "card"
+            or existing.product_id != product_id
+        ):
+            raise BusinessError("Order idempotency key does not match this request.")
+        return existing
+    user = _validate_user(await session.get(User, user_id))
+    product = _validate_product(await session.get(Product, product_id))
+    try:
+        order = await _new_product_order(
+            session,
+            user,
+            product,
+            kind="purchase",
+            payment_method="card",
+            coupon_code=coupon_code,
+            idempotency_key=idempotency_key,
+        )
+        await session.commit()
+        return order
+    except IntegrityError:
+        await session.rollback()
+        if idempotency_key:
+            existing = await _existing_order(session, idempotency_key)
+            if (
+                existing is not None
+                and existing.user_id == user_id
+                and existing.kind == "purchase"
+                and existing.payment_method == "card"
+                and existing.product_id == product_id
+            ):
+                return existing
+        raise
+    except Exception:
+        await session.rollback()
+        raise
+
+
+async def create_topup_order(
+    session: AsyncSession,
+    user_id: int,
+    amount_toman: int,
+    idempotency_key: str | None = None,
+) -> Order:
+    existing = await _existing_order(session, idempotency_key)
+    if existing is not None:
+        if existing.user_id != user_id:
+            raise BusinessError("Order idempotency key belongs to another user.")
+        if existing.kind != "topup":
+            raise BusinessError("Order idempotency key does not match this request.")
+        return existing
     user = _validate_user(await session.get(User, user_id))
     if amount_toman <= 0:
         raise BusinessError("Amount must be positive.")
@@ -482,14 +768,34 @@ async def create_topup_order(session: AsyncSession, user_id: int, amount_toman: 
         order_ref=new_reference("TOP"),
         user_id=user.telegram_id,
         product_id=None,
+        original_amount_toman=amount_toman,
+        discount_amount_toman=0,
+        commission_snapshot={},
+        idempotency_key=idempotency_key,
+        wallet_used_amount_toman=0,
         kind="topup",
         payment_method="card",
         amount_toman=amount_toman,
         status="pending",
     )
-    session.add(order)
-    await session.commit()
-    return order
+    try:
+        session.add(order)
+        await session.commit()
+        return order
+    except IntegrityError:
+        await session.rollback()
+        if idempotency_key:
+            existing = await _existing_order(session, idempotency_key)
+            if (
+                existing is not None
+                and existing.user_id == user_id
+                and existing.kind == "topup"
+            ):
+                return existing
+        raise
+    except Exception:
+        await session.rollback()
+        raise
 
 
 async def wallet_purchase(
@@ -497,7 +803,26 @@ async def wallet_purchase(
     user_id: int,
     product_id: int,
     provisioner: Provisioner | None = None,
+    coupon_code: str | None = None,
+    idempotency_key: str | None = None,
 ) -> Service:
+    existing = await _existing_order(session, idempotency_key)
+    if existing is not None:
+        if existing.user_id != user_id:
+            raise BusinessError("Order idempotency key belongs to another user.")
+        if (
+            existing.kind != "purchase"
+            or existing.payment_method != "wallet"
+            or existing.product_id != product_id
+            or existing.status != "paid"
+        ):
+            raise BusinessError("Wallet order idempotency key does not match this request.")
+        service = await session.scalar(
+            select(Service).where(Service.order_id == existing.id)
+        )
+        if service is not None:
+            return service
+        raise BusinessError("The idempotent order has no provisioned service.")
     user = _validate_user(await session.get(User, user_id))
     product = _validate_product(await session.get(Product, product_id))
     if provisioner is None:
@@ -505,33 +830,28 @@ async def wallet_purchase(
     peer: PeerSpec | None = None
     provisioned = False
     try:
-        # Atomically reserve the funds so concurrent purchases cannot spend
-        # the same wallet balance twice.
-        debit = await session.execute(
-            update(User)
-            .where(
-                User.telegram_id == user_id,
-                User.is_blocked.is_(False),
-                User.wallet_balance >= product.price_toman,
-            )
-            .values(wallet_balance=User.wallet_balance - product.price_toman)
-            .execution_options(synchronize_session=False)
-        )
-        if debit.rowcount != 1:
-            raise BusinessError("Insufficient wallet balance.")
-        await session.refresh(user)
-
-        order = Order(
-            order_ref=new_reference("ORD"),
-            user_id=user.telegram_id,
-            product_id=product.id,
+        await ensure_opening_balance(session, user)
+        order = await _new_product_order(
+            session,
+            user,
+            product,
             kind="purchase",
             payment_method="wallet",
-            amount_toman=product.price_toman,
-            status="pending",
+            coupon_code=coupon_code,
+            idempotency_key=idempotency_key,
         )
-        session.add(order)
-        await session.flush()
+        if order.amount_toman > 0:
+            await change_wallet(
+                session,
+                user_id,
+                -order.amount_toman,
+                kind="wallet_purchase",
+                ref_type="order",
+                ref_id=order.order_ref,
+                order_id=order.id,
+                note=order.order_ref,
+                idempotency_key=f"wallet_purchase:{order.id}",
+            )
         service = await _new_service(session, user, product, order)
         session.add(service)
         await session.flush()
@@ -542,16 +862,28 @@ async def wallet_purchase(
         order.status = "paid"
         order.paid_at = utcnow()
         service.is_active = True
-        session.add(Transaction(
-            user_id=user.telegram_id,
-            order_id=order.id,
-            kind="wallet_purchase",
-            amount_toman=-product.price_toman,
-            status="paid",
-            note=order.order_ref,
-        ))
+        await _finalize_coupon(session, order)
+        await _settle_rewards(session, order)
         await session.commit()
         return service
+    except IntegrityError:
+        await _rollback_and_revoke(session, provisioner, peer, provisioned)
+        if idempotency_key:
+            existing = await _existing_order(session, idempotency_key)
+            if (
+                existing is not None
+                and existing.user_id == user_id
+                and existing.kind == "purchase"
+                and existing.payment_method == "wallet"
+                and existing.product_id == product_id
+                and existing.status == "paid"
+            ):
+                service = await session.scalar(
+                    select(Service).where(Service.order_id == existing.id)
+                )
+                if service is not None:
+                    return service
+        raise
     except Exception:
         await _rollback_and_revoke(session, provisioner, peer, provisioned)
         raise
@@ -583,22 +915,20 @@ async def approve_order(
     provisioned = False
     try:
         user = _validate_user(await session.get(User, order.user_id))
+        await ensure_opening_balance(session, user)
         if order.kind == "topup":
-            await session.execute(
-                update(User)
-                .where(User.telegram_id == user.telegram_id)
-                .values(wallet_balance=User.wallet_balance + order.amount_toman)
-                .execution_options(synchronize_session=False)
-            )
-            await session.refresh(user)
-            session.add(Transaction(
-                user_id=user.telegram_id,
-                order_id=order.id,
+            await change_wallet(
+                session,
+                user.telegram_id,
+                order.amount_toman,
                 kind="topup",
-                amount_toman=order.amount_toman,
-                status="paid",
+                ref_type="order",
+                ref_id=order.order_ref,
+                order_id=order.id,
+                created_by=admin_id,
                 note="Approved by administrator",
-            ))
+                idempotency_key=f"topup:{order.id}",
+            )
         elif order.kind == "purchase":
             product = _validate_product(await session.get(Product, order.product_id))
             if provisioner is None:
@@ -611,11 +941,13 @@ async def approve_order(
             await asyncio.to_thread(provisioner.provision, peer)
             provisioned = True
             service.is_active = True
+            # This legacy projection records the card portion; wallet deductions
+            # already have their own immutable WalletTransaction entries.
             session.add(Transaction(
                 user_id=user.telegram_id,
                 order_id=order.id,
                 kind="card_purchase",
-                amount_toman=order.amount_toman,
+                amount_toman=order.card_amount_toman,
                 status="paid",
                 note="Card payment approved by administrator",
             ))
@@ -624,6 +956,8 @@ async def approve_order(
 
         order.status = "paid"
         order.paid_at = utcnow()
+        await _finalize_coupon(session, order)
+        await _settle_rewards(session, order)
         session.add(AuditLog(
             admin_id=admin_id,
             action="approve_order",
@@ -650,6 +984,25 @@ async def reject_order(session: AsyncSession, order_id: int, admin_id: int, note
     try:
         order = await session.get(Order, order_id)
         await session.refresh(order)
+        if (order.wallet_used_amount_toman or 0) > 0:
+            await change_wallet(
+                session,
+                order.user_id,
+                order.wallet_used_amount_toman,
+                kind="wallet_refund",
+                ref_type="refund",
+                ref_id=order.id,
+                order_id=order.id,
+                created_by=admin_id,
+                note="Wallet deduction refunded after receipt rejection",
+                idempotency_key=f"wallet_refund:{order.id}",
+            )
+        await _release_coupon(session, order)
+        await session.execute(
+            update(Commission)
+            .where(Commission.order_id == order.id, Commission.status == "pending")
+            .values(status="canceled")
+        )
         order.status = "rejected"
         order.admin_note = note
         session.add(AuditLog(
@@ -658,6 +1011,51 @@ async def reject_order(session: AsyncSession, order_id: int, admin_id: int, note
             target=str(order.id),
             details=note,
         ))
+        await session.commit()
+        return order
+    except Exception:
+        await session.rollback()
+        raise
+
+
+async def apply_wallet_deduction(
+    session: AsyncSession, order_id: int, amount: int, user_id: int | None = None
+) -> Order:
+    """Optionally pay part of a pending card order from the buyer's wallet."""
+    order = await session.get(Order, order_id)
+    if order is None or order.status != "pending" or order.payment_method != "card":
+        raise BusinessError("Order is not pending for card payment.")
+    if user_id is not None and order.user_id != user_id:
+        raise BusinessError("You do not own this order.")
+    if order.kind != "purchase":
+        raise BusinessError("Wallet deduction is only available for product orders.")
+    if (order.wallet_used_amount_toman or 0) > 0:
+        raise BusinessError("Wallet deduction has already been applied to this order.")
+    amount = int(amount)
+    if amount <= 0 or amount > order.card_amount_toman:
+        raise BusinessError("Wallet deduction amount is invalid.")
+    key = f"wallet_order_payment:{order.id}"
+    existing = await session.scalar(
+        select(WalletTransaction).where(WalletTransaction.idempotency_key == key)
+    )
+    if existing is not None:
+        return order
+    try:
+        await change_wallet(
+            session,
+            order.user_id,
+            -amount,
+            kind="wallet_order_payment",
+            ref_type="order",
+            ref_id=order.order_ref,
+            order_id=order.id,
+            note="Partial wallet payment for card order",
+            idempotency_key=key,
+        )
+        order.wallet_used_amount_toman = amount
+        snapshot = dict(order.commission_snapshot or {})
+        snapshot["wallet_used_amount"] = amount
+        order.commission_snapshot = snapshot
         await session.commit()
         return order
     except Exception:
@@ -705,6 +1103,8 @@ async def renew_service(
     user_id: int,
     service_ref: str,
     provisioner: Provisioner | None = None,
+    coupon_code: str | None = None,
+    idempotency_key: str | None = None,
 ) -> Service:
     user = _validate_user(await session.get(User, user_id))
     result = await session.execute(
@@ -713,6 +1113,19 @@ async def renew_service(
     service = result.scalar_one_or_none()
     if service is None:
         raise BusinessError("Service not found.")
+    service_id = service.id
+    service_order_id = service.order_id
+    existing = await _existing_order(session, idempotency_key)
+    if existing is not None:
+        if (
+            existing.user_id != user_id
+            or existing.kind != "renewal"
+            or existing.payment_method != "wallet"
+            or existing.status != "paid"
+            or existing.id != service_order_id
+        ):
+            raise BusinessError("Renewal idempotency key is invalid.")
+        return service
     product = _validate_product(await session.get(Product, service.product_id))
     if provisioner is None:
         # Renewal must use the server captured when this service was created,
@@ -723,31 +1136,29 @@ async def renew_service(
     peer = _peer(service)
     provisioned = False
     try:
-        debit = await session.execute(
-            update(User)
-            .where(
-                User.telegram_id == user_id,
-                User.is_blocked.is_(False),
-                User.wallet_balance >= product.price_toman,
-            )
-            .values(wallet_balance=User.wallet_balance - product.price_toman)
-            .execution_options(synchronize_session=False)
-        )
-        if debit.rowcount != 1:
-            raise BusinessError("Insufficient wallet balance.")
-        await session.refresh(user)
-        order = Order(
-            order_ref=new_reference("REN"),
-            user_id=user.telegram_id,
-            product_id=product.id,
+        await ensure_opening_balance(session, user)
+        order = await _new_product_order(
+            session,
+            user,
+            product,
             kind="renewal",
             payment_method="wallet",
-            amount_toman=product.price_toman,
-            status="paid",
-            paid_at=utcnow(),
+            coupon_code=coupon_code,
+            idempotency_key=idempotency_key,
+            status="pending",
         )
-        session.add(order)
-        await session.flush()
+        if order.amount_toman > 0:
+            await change_wallet(
+                session,
+                user_id,
+                -order.amount_toman,
+                kind="renewal",
+                ref_type="order",
+                ref_id=order.order_ref,
+                order_id=order.id,
+                note=service.service_ref,
+                idempotency_key=f"renewal:{order.id}",
+            )
         if not service.is_active:
             # Quota/expiry enforcement removes the peer. Recreate it before
             # marking the renewed service active again.
@@ -757,45 +1168,83 @@ async def renew_service(
         start = max(_as_utc(service.expires_at), utcnow())
         service.expires_at = start + timedelta(days=product.days)
         await _reset_traffic_accounting(session, service, provisioner)
-        session.add(Transaction(
-            user_id=user.telegram_id,
-            order_id=order.id,
-            kind="renewal",
-            amount_toman=-product.price_toman,
-            status="paid",
-            note=service.service_ref,
-        ))
+        order.status = "paid"
+        order.paid_at = utcnow()
+        await _finalize_coupon(session, order)
+        await _settle_rewards(session, order)
         await session.commit()
         return service
+    except IntegrityError:
+        await _rollback_and_revoke(session, provisioner, peer, provisioned)
+        if idempotency_key:
+            existing = await _existing_order(session, idempotency_key)
+            if (
+                existing is not None
+                and existing.user_id == user_id
+                and existing.kind == "renewal"
+                and existing.payment_method == "wallet"
+                and existing.status == "paid"
+                and existing.id == service_order_id
+            ):
+                restored = await session.get(Service, service_id)
+                if restored is not None:
+                    return restored
+        raise
     except Exception:
         await _rollback_and_revoke(session, provisioner, peer, provisioned)
         raise
 
 
-async def adjust_wallet(session: AsyncSession, admin_id: int, user_id: int, amount: int, reason: str) -> User:
+async def adjust_wallet(
+    session: AsyncSession,
+    admin_id: int,
+    user_id: int,
+    amount: int,
+    reason: str,
+    idempotency_key: str | None = None,
+) -> User:
     if amount == 0 or not reason.strip():
         raise BusinessError("Amount and reason are required.")
     user = await session.get(User, user_id)
     if user is None:
         raise BusinessError("User not found.")
-    if user.wallet_balance + amount < 0:
-        raise BusinessError("Resulting balance cannot be negative.")
-    user.wallet_balance += amount
-    session.add(Transaction(
-        user_id=user_id,
-        kind="admin_adjustment",
-        amount_toman=amount,
-        status="paid",
-        note=reason,
-    ))
-    session.add(AuditLog(
-        admin_id=admin_id,
-        action="adjust_wallet",
-        target=str(user_id),
-        details=f"amount={amount}; reason={reason}",
-    ))
-    await session.commit()
-    return user
+    await ensure_opening_balance(session, user)
+    if idempotency_key:
+        existing = await session.scalar(
+            select(WalletTransaction).where(
+                WalletTransaction.idempotency_key == idempotency_key
+            )
+        )
+        if existing is not None:
+            if existing.user_id != user_id or existing.kind != "admin_adjustment":
+                raise BusinessError("Wallet adjustment idempotency key is invalid.")
+            return user
+    try:
+        entry = await change_wallet(
+            session,
+            user_id,
+            amount,
+            kind="admin_adjustment",
+            ref_type="adjustment",
+            ref_id=user_id,
+            created_by=admin_id,
+            note=reason,
+            idempotency_key=idempotency_key,
+        )
+        session.add(AuditLog(
+            admin_id=admin_id,
+            action="adjust_wallet",
+            target=str(user_id),
+            details=(
+                f"from={entry.balance_after - amount}; to={entry.balance_after}; "
+                f"amount={amount}; reason={reason}"
+            ),
+        ))
+        await session.commit()
+        return user
+    except Exception:
+        await session.rollback()
+        raise
 
 
 async def set_user_blocked(session: AsyncSession, admin_id: int, user_id: int, blocked: bool) -> User:

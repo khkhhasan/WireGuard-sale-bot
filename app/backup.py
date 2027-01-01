@@ -14,9 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .database import SessionLocal, init_db
 from .models import (
     AuditLog,
+    Commission,
+    Coupon,
     MikroTikServer,
     Order,
     Product,
+    Referral,
     Service,
     ServiceTrafficState,
     Setting,
@@ -24,6 +27,7 @@ from .models import (
     TicketMessage,
     Transaction,
     User,
+    WalletTransaction,
     utcnow,
 )
 from .security import decrypt_secret, encrypt_secret
@@ -36,18 +40,23 @@ class BackupError(RuntimeError):
 # Insertion order respects foreign keys; reversal is used for restoration.
 TABLES = (
     User,
+    Referral,
     MikroTikServer,
+    Coupon,
     Product,
     Order,
     Service,
     ServiceTrafficState,
     Transaction,
+    WalletTransaction,
+    Commission,
     AuditLog,
     Setting,
     Ticket,
     TicketMessage,
 )
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
+PRE_LEDGER_FORMAT_VERSION = 3
 LEGACY_FORMAT_VERSION = 1
 PRE_SERVER_FORMAT_VERSION = 2
 _TYPE_KEY = "__wireguard_backup_type__"
@@ -138,6 +147,7 @@ async def restore_backup(session: AsyncSession, source: str | Path) -> None:
         if version not in {
             LEGACY_FORMAT_VERSION,
             PRE_SERVER_FORMAT_VERSION,
+            PRE_LEDGER_FORMAT_VERSION,
             FORMAT_VERSION,
         }:
             raise ValueError("Unsupported backup format.")
@@ -151,10 +161,14 @@ async def restore_backup(session: AsyncSession, source: str | Path) -> None:
             if set(table_payload) != current_tables:
                 raise ValueError("Backup table set is invalid.")
         else:
-            # Versions 1/2 predate server management. The new table is
-            # optional when reading them; missing legacy ticket tables remain
-            # empty during restore.
-            required_tables = current_tables - {"mikrotik_servers"}
+            # Older formats predate one or more additive tables.  They remain
+            # restorable; missing tables simply restore as empty collections.
+            ledger_tables = {
+                "referrals", "coupons", "wallet_transactions", "commissions"
+            }
+            required_tables = current_tables - ledger_tables
+            if version in {LEGACY_FORMAT_VERSION, PRE_SERVER_FORMAT_VERSION}:
+                required_tables -= {"mikrotik_servers"}
             if version == LEGACY_FORMAT_VERSION:
                 required_tables -= {"tickets", "ticket_messages"}
             if not required_tables.issubset(table_payload):
@@ -165,17 +179,26 @@ async def restore_backup(session: AsyncSession, source: str | Path) -> None:
             if not isinstance(rows, list):
                 raise TypeError("Backup rows are invalid.")
             current_columns = set(_columns(model))
-            legacy_columns = set(current_columns)
-            if model in {Product, Service} and version < FORMAT_VERSION:
-                legacy_columns.discard("mikrotik_server_id")
-            allowed_column_sets = (current_columns, legacy_columns)
             decoded_rows = []
             for row in rows:
-                if not isinstance(row, dict) or set(row) not in allowed_column_sets:
+                if not isinstance(row, dict):
+                    raise TypeError("Backup columns are invalid.")
+                if version == FORMAT_VERSION:
+                    if set(row) != current_columns:
+                        raise ValueError("Backup columns are invalid.")
+                elif not set(row).issubset(current_columns):
+                    # Older backups may omit any fields introduced later, but
+                    # unknown fields are still rejected rather than silently
+                    # discarding data or executing unexpected values.
                     raise ValueError("Backup columns are invalid.")
-                # Missing new nullable fields are omitted so model defaults
-                # (NULL) apply when restoring an older backup.
+                # Missing fields are omitted so model defaults (NULL/False)
+                # apply when restoring an older backup.
                 decoded_rows.append({key: _decode(value) for key, value in row.items()})
+            if model is Order:
+                for row in decoded_rows:
+                    row.setdefault("original_amount_toman", row.get("amount_toman"))
+                    row.setdefault("discount_amount_toman", 0)
+                    row.setdefault("wallet_used_amount_toman", 0)
             decoded[model] = decoded_rows
     except Exception as exc:
         raise BackupError("Backup is invalid or cannot be decrypted.") from exc
@@ -190,6 +213,14 @@ async def restore_backup(session: AsyncSession, source: str | Path) -> None:
         for model in TABLES:
             for row in decoded[model]:
                 session.add(model(**row))
+        # Backups from before the ledger did not contain WalletTransaction
+        # rows.  Snapshot each restored cached balance once so the next wallet
+        # operation cannot see an empty ledger beside a non-zero cache.
+        from .ledger import ensure_opening_balance
+
+        restored_users = (await session.execute(select(User))).scalars().all()
+        for user in restored_users:
+            await ensure_opening_balance(session, user)
         await session.commit()
     except Exception as exc:
         await session.rollback()

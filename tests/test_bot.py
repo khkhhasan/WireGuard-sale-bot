@@ -225,7 +225,7 @@ def _patch_wallet_purchase(monkeypatch, service):
     async def fake_ensure_user(_user):
         return None
 
-    async def fake_purchase(*_args):
+    async def fake_purchase(*_args, **_kwargs):
         return service
 
     monkeypatch.setattr("app.bot.ensure_user", fake_ensure_user)

@@ -9,7 +9,18 @@ from openpyxl import Workbook
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import Order, Product, Service, Transaction, User, utcnow
+from .models import (
+    Commission,
+    Coupon,
+    Order,
+    Product,
+    Referral,
+    Service,
+    Transaction,
+    User,
+    WalletTransaction,
+    utcnow,
+)
 
 
 class ReportError(RuntimeError):
@@ -46,6 +57,11 @@ async def load_report_data(session: AsyncSession) -> dict[str, list[dict]]:
             Order.kind,
             Order.payment_method,
             Order.amount_toman,
+            Order.original_amount_toman,
+            Order.discount_amount_toman,
+            Order.coupon_id,
+            Order.referrer_id,
+            Order.wallet_used_amount_toman,
             Order.status,
             Order.created_at,
             Order.paid_at,
@@ -90,6 +106,8 @@ async def load_report_data(session: AsyncSession) -> dict[str, list[dict]]:
             User.full_name,
             User.is_blocked,
             User.wallet_balance,
+            User.phone_number,
+            User.referral_prompted,
             User.created_at,
         ],
         [User.telegram_id],
@@ -107,10 +125,67 @@ async def load_report_data(session: AsyncSession) -> dict[str, list[dict]]:
         ],
         [Product.id],
     )
+    wallet_transactions = await _fetch(
+        session,
+        [
+            WalletTransaction.id,
+            WalletTransaction.user_id,
+            WalletTransaction.order_id,
+            WalletTransaction.type,
+            WalletTransaction.amount_toman,
+            WalletTransaction.balance_after,
+            WalletTransaction.kind,
+            WalletTransaction.ref_type,
+            WalletTransaction.ref_id,
+            WalletTransaction.created_by,
+            WalletTransaction.note,
+            WalletTransaction.created_at,
+        ],
+        [WalletTransaction.id],
+    )
+    ledger_balances: dict[int, int] = {}
+    for entry in wallet_transactions:
+        user_id = entry["user_id"]
+        amount = int(entry["amount_toman"] or 0)
+        ledger_balances[user_id] = ledger_balances.get(user_id, 0) + (
+            amount if entry["type"] == "credit" else -amount
+        )
+    for user in users:
+        if user["telegram_id"] in ledger_balances:
+            user["wallet_balance"] = ledger_balances[user["telegram_id"]]
+
+    referrals = await _fetch(
+        session,
+        [Referral.id, Referral.referrer_id, Referral.referred_user_id, Referral.created_at],
+        [Referral.id],
+    )
+    coupons = await _fetch(
+        session,
+        [
+            Coupon.id, Coupon.code, Coupon.percent, Coupon.fixed_toman,
+            Coupon.max_uses, Coupon.used, Coupon.reserved_uses,
+            Coupon.min_amount_toman, Coupon.expires_at, Coupon.is_active,
+            Coupon.created_at,
+        ],
+        [Coupon.id],
+    )
+    commissions = await _fetch(
+        session,
+        [
+            Commission.id, Commission.order_id, Commission.beneficiary_user_id,
+            Commission.type, Commission.rate, Commission.amount_toman,
+            Commission.status, Commission.paid_at, Commission.created_at,
+        ],
+        [Commission.id],
+    )
     return {
         "Orders": orders,
         "Services": services,
         "Transactions": transactions,
+        "WalletTransactions": wallet_transactions,
+        "Referrals": referrals,
+        "Coupons": coupons,
+        "Commissions": commissions,
         "Users": users,
         "Products": products,
     }
@@ -146,6 +221,14 @@ def _xlsx_report(data: dict[str, list[dict]]) -> bytes:
                 "Orders": ["id", "order_ref", "user_id", "amount_toman", "status"],
                 "Services": ["id", "service_ref", "user_id", "expires_at", "is_active"],
                 "Transactions": ["id", "user_id", "kind", "amount_toman", "status"],
+                "WalletTransactions": [
+                    "id", "user_id", "type", "amount_toman", "balance_after", "kind"
+                ],
+                "Referrals": ["id", "referrer_id", "referred_user_id", "created_at"],
+                "Coupons": ["id", "code", "percent", "used", "reserved_uses", "is_active"],
+                "Commissions": [
+                    "id", "order_id", "beneficiary_user_id", "amount_toman", "status"
+                ],
                 "Users": ["telegram_id", "username", "wallet_balance", "is_blocked"],
                 "Products": ["id", "name", "price_toman", "days", "is_active"],
             }[sheet_name]
