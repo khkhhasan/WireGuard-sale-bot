@@ -113,7 +113,38 @@ async def _discover_mikrotik_server(runtime):
             "MikroTik server discovery failed (%s)", type(exc).__name__
         )
         raise BusinessError(
-            "دریافت Endpoint و Public Key از MikroTik ناموفق بود؛ تنظیمات شبکه را بررسی کنید."
+            "دریافت Endpoint و Public Key از MikroTik ناموفق بود؛ تنظیمات شبکه "
+            "را بررسی کنید یا از پنل MikroTik دکمهٔ «تست اتصال» را بزنید."
+        ) from exc
+
+
+async def check_mikrotik_connection(runtime) -> None:
+    """Run the read-only MikroTik connection check without exposing secrets."""
+    if runtime.provisioner.lower() != "mikrotik":
+        raise BusinessError(
+            "Provisioner روی MikroTik تنظیم نشده است؛ ابتدا حالت MikroTik را انتخاب کنید."
+        )
+    try:
+        provisioner = get_provisioner(runtime)
+        if not hasattr(provisioner, "read_server_spec"):
+            raise BusinessError(
+                "Provisioner فعلی امکان خواندن تنظیمات MikroTik را ندارد."
+            )
+        # read_server_spec deliberately reads only public server metadata. The
+        # result is discarded here so neither keys nor endpoint data are sent
+        # to Telegram by the connection-test button.
+        await asyncio.to_thread(provisioner.read_server_spec)
+    except BusinessError:
+        raise
+    except Exception as exc:
+        # routeros-api exceptions can contain the complete login command. Log
+        # only the exception class and return a fixed, non-sensitive message.
+        logger.warning(
+            "MikroTik connection test failed (%s)", type(exc).__name__
+        )
+        raise BusinessError(
+            "تست اتصال MikroTik ناموفق بود؛ Host، Port، SSL، نام کاربری/رمز، "
+            "دسترسی API و نام interface را بررسی کنید."
         ) from exc
 
 

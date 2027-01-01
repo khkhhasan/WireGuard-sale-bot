@@ -12,6 +12,7 @@ from app.services import (
     BusinessError,
     approve_order,
     automatic_product_defaults,
+    check_mikrotik_connection,
     create_automatic_product,
     create_topup_order,
     renew_service,
@@ -244,3 +245,39 @@ async def test_automatic_product_can_discover_mikrotik_server(session_factory, m
         defaults = await automatic_product_defaults(session)
     assert defaults["endpoint"] == spec.endpoint
     assert defaults["server_public_key"] == server_key
+
+
+@pytest.mark.asyncio
+async def test_mikrotik_connection_test_reads_server_without_returning_secrets(monkeypatch):
+    runtime = SimpleNamespace(provisioner="mikrotik")
+    calls = []
+
+    class Provisioner:
+        def read_server_spec(self):
+            calls.append("read")
+            return SimpleNamespace(endpoint="vpn.example.com:51820", public_key="secret")
+
+    monkeypatch.setattr("app.services.get_provisioner", lambda _settings: Provisioner())
+    await check_mikrotik_connection(runtime)
+    assert calls == ["read"]
+
+
+@pytest.mark.asyncio
+async def test_mikrotik_connection_test_hides_login_payload(monkeypatch):
+    runtime = SimpleNamespace(provisioner="mikrotik")
+
+    class Provisioner:
+        def read_server_spec(self):
+            raise RuntimeError("login =password=do-not-leak")
+
+    monkeypatch.setattr("app.services.get_provisioner", lambda _settings: Provisioner())
+    with pytest.raises(BusinessError) as exc_info:
+        await check_mikrotik_connection(runtime)
+    assert "do-not-leak" not in str(exc_info.value)
+    assert "تست اتصال" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_mikrotik_connection_test_requires_mikrotik_provisioner():
+    with pytest.raises(BusinessError):
+        await check_mikrotik_connection(SimpleNamespace(provisioner="none"))

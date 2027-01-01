@@ -3,7 +3,12 @@ import asyncio
 import pytest
 from aiogram import Dispatcher
 
-from app.bot import admin_refresh_callback, make_dispatcher, router
+from app.bot import (
+    admin_refresh_callback,
+    admin_test_mikrotik_callback,
+    make_dispatcher,
+    router,
+)
 from app.supervisor import BotSupervisor
 
 
@@ -33,6 +38,13 @@ def test_dispatcher_factory_supports_repeated_restarts():
     assert any(
         handler.callback is admin_refresh_callback
         for handler in second.sub_routers[0].callback_query.handlers
+    )
+
+
+def test_mikrotik_connection_test_handler_is_registered():
+    assert any(
+        handler.callback is admin_test_mikrotik_callback
+        for handler in router.callback_query.handlers
     )
 
 

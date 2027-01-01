@@ -58,6 +58,7 @@ from .services import (
     adjust_wallet,
     approve_order,
     automatic_product_defaults,
+    check_mikrotik_connection,
     close_ticket,
     create_automatic_product,
     create_card_order,
@@ -1617,6 +1618,7 @@ async def admin_mikrotik_settings_callback(callback: CallbackQuery) -> None:
             button("تغییر SSL", "admin:settings:toggle_mikrotik_ssl"),
             button("تأیید گواهی", "admin:settings:toggle_mikrotik_ssl_verify"),
         ],
+        [button("تست اتصال MikroTik", "admin:settings:test_mikrotik")],
         back_row("admin:settings"),
     ])
     await edit_or_answer(callback, text, keyboard)
@@ -1715,6 +1717,33 @@ async def admin_toggle_mikrotik_ssl_verify_callback(callback: CallbackQuery) -> 
         )
     await edit_or_answer(
         callback, text, markup([back_row("admin:settings:mikrotik")])
+    )
+
+
+@router.callback_query(F.data == "admin:settings:test_mikrotik")
+async def admin_test_mikrotik_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer("در حال تست اتصال MikroTik…")
+    try:
+        async with SessionLocal() as session:
+            runtime = await get_runtime_settings(session)
+        await check_mikrotik_connection(runtime)
+    except BusinessError as exc:
+        text = f"❌ {esc(exc)}"
+    except Exception as exc:  # noqa: BLE001 - return a safe error without leaking payloads
+        logger.warning(
+            "MikroTik connection test callback failed (%s)", type(exc).__name__
+        )
+        text = "❌ تست اتصال با خطای غیرمنتظره مواجه شد."
+    else:
+        text = (
+            "✅ اتصال MikroTik و خواندن interface موفق بود؛ "
+            "محصول را دوباره امتحان کنید."
+        )
+    await callback.message.answer(
+        text, reply_markup=markup([back_row("admin:settings:mikrotik")])
     )
 
 
