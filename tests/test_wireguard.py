@@ -160,6 +160,7 @@ def test_wireguard_uri_encodes_credentials_and_preserves_peer_settings(monkeypat
     assert query == {
         "publickey": ["server+/="],
         "address": ["10.8.0.2/32"],
+        "mtu": ["1280"],
         "allowedips": ["0.0.0.0/0, ::/0"],
         "dns": ["1.1.1.1,8.8.8.8"],
         "keepalive": ["25"],
@@ -168,7 +169,6 @@ def test_wireguard_uri_encodes_credentials_and_preserves_peer_settings(monkeypat
     assert "private%2B%2F%3D" in uri
     assert "private+/=" not in uri
     assert "%20" in uri
-    assert "mtu" not in query
     assert "presharedkey" not in query
 
     config = build_config(service)

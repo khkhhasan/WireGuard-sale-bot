@@ -7,6 +7,10 @@ from .config import Settings, get_settings
 from .models import Service
 from .security import decrypt_private_key
 
+# The user-supplied URI format uses this MTU. It is intentionally URI-only:
+# Service has no MTU column and build_config remains unchanged.
+WIREGUARD_URI_MTU = "1280"
+
 
 class ProvisioningError(RuntimeError):
     """A network operation could not be completed safely."""
@@ -285,13 +289,15 @@ def build_wireguard_uri(service: Service, name: str | None = None) -> str:
     The URI intentionally contains the same private key as the .conf file.
     Callers must only send it to the service owner and must never log it.
     AllowedIPs and the keepalive value are included so the URI does not lose
-    peer settings from the .conf file. There is no MTU or pre-shared-key value
-    on ``Service`` (and none in ``build_config``), so neither is invented here.
+    peer settings from the .conf file. The requested URI format uses MTU 1280;
+    that value is explicit and URI-only because Service has no MTU column.
+    No pre-shared-key value is invented because neither payload contains one.
     """
     private_key = decrypt_private_key(service.private_key_encrypted)
     query: dict[str, str] = {
         "publickey": service.server_public_key,
         "address": service.address,
+        "mtu": WIREGUARD_URI_MTU,
         "allowedips": service.allowed_ips,
     }
     if service.dns:
