@@ -1600,7 +1600,8 @@ async def admin_mikrotik_settings_callback(callback: CallbackQuery) -> None:
         f"Username: <code>{esc(runtime.mikrotik_username or '—')}</code>\n"
         f"Password: {'••••••' if runtime.mikrotik_password else '—'}\n"
         f"WireGuard interface: <code>{esc(runtime.mikrotik_wireguard_interface)}</code>\n"
-        f"SSL: {'روشن' if runtime.mikrotik_use_ssl else 'خاموش'}"
+        f"SSL: {'روشن' if runtime.mikrotik_use_ssl else 'خاموش'}\n"
+        f"تأیید گواهی: {'روشن' if runtime.mikrotik_ssl_verify else 'خاموش (تست موقت)'}"
     )
     keyboard = markup([
         [
@@ -1612,7 +1613,10 @@ async def admin_mikrotik_settings_callback(callback: CallbackQuery) -> None:
             button("Password", "admin:settings:edit:mikrotik_password"),
         ],
         [button("WireGuard interface", "admin:settings:edit:mikrotik_wireguard_interface")],
-        [button("تغییر SSL", "admin:settings:toggle_mikrotik_ssl")],
+        [
+            button("تغییر SSL", "admin:settings:toggle_mikrotik_ssl"),
+            button("تأیید گواهی", "admin:settings:toggle_mikrotik_ssl_verify"),
+        ],
         back_row("admin:settings"),
     ])
     await edit_or_answer(callback, text, keyboard)
@@ -1681,6 +1685,36 @@ async def admin_toggle_mikrotik_ssl_callback(callback: CallbackQuery) -> None:
         callback,
         f"اتصال MikroTik با SSL: {'روشن' if new_value else 'خاموش'}",
         markup([back_row("admin:settings:mikrotik")]),
+    )
+
+
+@router.callback_query(F.data == "admin:settings:toggle_mikrotik_ssl_verify")
+async def admin_toggle_mikrotik_ssl_verify_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        runtime = await get_runtime_settings(session)
+        new_value = not runtime.mikrotik_ssl_verify
+        await set_runtime_setting(
+            session, "mikrotik_ssl_verify", str(new_value).lower()
+        )
+        session.add(AuditLog(
+            admin_id=callback.from_user.id,
+            action="toggle_mikrotik_ssl_verify",
+            details=str(new_value),
+        ))
+        await session.commit()
+    await callback.answer("تأیید گواهی تغییر کرد.")
+    if new_value:
+        text = "تأیید گواهی SSL روشن شد."
+    else:
+        text = (
+            "⚠️ برای تست موقت، تأیید گواهی SSL خاموش شد. هویت گواهی تأیید "
+            "نمی‌شود؛ بعد از تست دوباره آن را روشن کنید."
+        )
+    await edit_or_answer(
+        callback, text, markup([back_row("admin:settings:mikrotik")])
     )
 
 

@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     mikrotik_password: str = ""
     mikrotik_wireguard_interface: str = "wireguard1"
     mikrotik_use_ssl: bool = False
+    # Certificate and hostname verification stay enabled by default. Disabling
+    # them is an explicit, temporary-testing option only.
+    mikrotik_ssl_verify: bool = True
 
     # Automatic product creation defaults. The Telegram product form asks only
     # for duration and traffic; these values fill the remaining required fields.

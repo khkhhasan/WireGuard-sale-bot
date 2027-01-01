@@ -291,6 +291,7 @@ def prompt_basic_configuration(
         "MIKROTIK_PASSWORD": "",
         "MIKROTIK_WIREGUARD_INTERFACE": "wireguard1",
         "MIKROTIK_USE_SSL": "false",
+        "MIKROTIK_SSL_VERIFY": "true",
         "DEFAULT_PRODUCT_PRICE": "",
         "WIREGUARD_ENDPOINT": "",
         "WIREGUARD_SERVER_PUBLIC_KEY": "",

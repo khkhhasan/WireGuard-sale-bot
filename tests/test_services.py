@@ -154,12 +154,14 @@ async def test_runtime_settings_encrypt_and_decrypt_sensitive_values(session_fac
     async with session_factory() as session:
         await set_runtime_setting(session, "mikrotik_password", "secret-password")
         await set_runtime_setting(session, "provisioner", "mikrotik")
+        await set_runtime_setting(session, "mikrotik_ssl_verify", "false")
         await session.commit()
         stored = await session.get(Setting, "mikrotik_password")
         assert stored.value != "secret-password"
         runtime = await get_runtime_settings(session)
         assert runtime.mikrotik_password == "secret-password"
         assert runtime.provisioner == "mikrotik"
+        assert runtime.mikrotik_ssl_verify is False
 
 
 @pytest.mark.asyncio

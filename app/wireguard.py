@@ -126,6 +126,7 @@ class MikroTikProvisioner:
             # to work around an authentication failure.
             plaintext_login=self.settings.mikrotik_use_ssl,
             use_ssl=self.settings.mikrotik_use_ssl,
+            ssl_verify=self.settings.mikrotik_ssl_verify,
         )
         try:
             api = pool.get_api()

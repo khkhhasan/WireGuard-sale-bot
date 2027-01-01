@@ -91,11 +91,11 @@ def test_mikrotik_reads_public_server_spec_without_private_key(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("use_ssl", "expected_plaintext_login"),
-    [(False, False), (True, True)],
+    ("use_ssl", "expected_plaintext_login", "ssl_verify"),
+    [(False, False, True), (True, True, True), (True, True, False)],
 )
 def test_mikrotik_modern_login_requires_tls_and_errors_are_sanitized(
-    monkeypatch, use_ssl, expected_plaintext_login
+    monkeypatch, use_ssl, expected_plaintext_login, ssl_verify
 ):
     captured = {}
 
@@ -119,6 +119,7 @@ def test_mikrotik_modern_login_requires_tls_and_errors_are_sanitized(
         mikrotik_username="api-user",
         mikrotik_password="do-not-leak",
         mikrotik_use_ssl=use_ssl,
+        mikrotik_ssl_verify=ssl_verify,
     ))
 
     with pytest.raises(ProvisioningError) as exc_info:
@@ -126,4 +127,5 @@ def test_mikrotik_modern_login_requires_tls_and_errors_are_sanitized(
 
     assert captured["use_ssl"] is use_ssl
     assert captured["plaintext_login"] is expected_plaintext_login
+    assert captured["ssl_verify"] is ssl_verify
     assert "do-not-leak" not in str(exc_info.value)

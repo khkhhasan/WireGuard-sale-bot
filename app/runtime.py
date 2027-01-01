@@ -17,6 +17,7 @@ RUNTIME_FIELDS = (
     "mikrotik_password",
     "mikrotik_wireguard_interface",
     "mikrotik_use_ssl",
+    "mikrotik_ssl_verify",
     "default_product_price",
     "wireguard_endpoint",
     "wireguard_server_public_key",
