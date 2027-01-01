@@ -74,6 +74,30 @@ def test_mikrotik_rejects_invalid_peer_counters(monkeypatch):
         provisioner.read_peer_stats(peer)
 
 
+def test_mikrotik_provisioning_errors_do_not_leak_routeros_payload(
+    monkeypatch, caplog
+):
+    provisioner, pool = make_provisioner(
+        monkeypatch, "/interface/wireguard/peers", []
+    )
+    api, pool = provisioner._connect()
+    resource = api.get_resource("/interface/wireguard/peers")
+
+    def fail_add(**_kwargs):
+        raise RuntimeError("login =password=do-not-leak")
+
+    resource.add = fail_add
+    monkeypatch.setattr(provisioner, "_connect", lambda: (api, pool))
+    peer = PeerSpec("wg_user", "public", "10.8.0.2/32", "SVC-1")
+
+    with pytest.raises(ProvisioningError) as exc_info:
+        provisioner.provision(peer)
+
+    assert "do-not-leak" not in str(exc_info.value)
+    assert "do-not-leak" not in caplog.text
+    assert pool.disconnected
+
+
 def test_mikrotik_reads_public_server_spec_without_private_key(monkeypatch):
     public_key, _ = generate_wireguard_keypair()
     provisioner, pool = make_provisioner(
@@ -94,11 +118,11 @@ def test_mikrotik_reads_public_server_spec_without_private_key(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("use_ssl", "expected_plaintext_login", "ssl_verify"),
-    [(False, False, True), (True, True, True), (True, True, False)],
+    ("use_ssl", "ssl_verify"),
+    [(False, True), (True, True), (True, False)],
 )
-def test_mikrotik_modern_login_requires_tls_and_errors_are_sanitized(
-    monkeypatch, use_ssl, expected_plaintext_login, ssl_verify
+def test_mikrotik_login_uses_challenge_response_and_sanitizes_errors(
+    monkeypatch, use_ssl, ssl_verify
 ):
     captured = {}
 
@@ -129,8 +153,11 @@ def test_mikrotik_modern_login_requires_tls_and_errors_are_sanitized(
         provisioner._connect()
 
     assert captured["use_ssl"] is use_ssl
-    assert captured["plaintext_login"] is expected_plaintext_login
+    assert captured["port"] == (8729 if use_ssl else 8728)
+    # Neither transport may send the API password as a clear-text login.
+    assert captured["plaintext_login"] is False
     assert captured["ssl_verify"] is ssl_verify
+    assert captured["ssl_verify_hostname"] is ssl_verify
     assert "do-not-leak" not in str(exc_info.value)
 
 

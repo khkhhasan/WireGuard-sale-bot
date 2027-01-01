@@ -25,10 +25,33 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class MikroTikServer(Base):
+    __tablename__ = "mikrotik_servers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    host: Mapped[str] = mapped_column(String(255), nullable=False)
+    api_port: Mapped[int] = mapped_column(Integer, nullable=False, default=8728)
+    api_ssl_port: Mapped[int] = mapped_column(Integer, nullable=False, default=8729)
+    username: Mapped[str] = mapped_column(String(255), nullable=False)
+    password_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    wireguard_interface: Mapped[str] = mapped_column(String(255), nullable=False)
+    address_pool: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    use_ssl: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    ssl_verify: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class Product(Base):
     __tablename__ = "products"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    mikrotik_server_id: Mapped[int | None] = mapped_column(
+        ForeignKey("mikrotik_servers.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     price_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -67,6 +90,11 @@ class Service(Base):
     service_ref: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.telegram_id"), nullable=False, index=True)
     product_id: Mapped[int] = mapped_column(Integer, ForeignKey("products.id"), nullable=False)
+    mikrotik_server_id: Mapped[int | None] = mapped_column(
+        ForeignKey("mikrotik_servers.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
     order_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("orders.id"), unique=True, nullable=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     public_key: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)

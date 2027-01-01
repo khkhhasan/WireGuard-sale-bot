@@ -216,6 +216,7 @@ WIREGUARD_ADDRESS_POOL=10.8.0.0/24
 PROVISIONER=mikrotik
 MIKROTIK_HOST=192.0.2.10
 MIKROTIK_PORT=8728
+MIKROTIK_SSL_PORT=8729
 MIKROTIK_USERNAME=api_user
 MIKROTIK_PASSWORD=secret
 MIKROTIK_WIREGUARD_INTERFACE=wireguard1
@@ -223,7 +224,13 @@ MIKROTIK_USE_SSL=false
 MIKROTIK_SSL_VERIFY=true
 ```
 
-Endpoint و Public Key سرور می‌توانند در تنظیمات شبکه وارد شوند یا برای محصول اول از interface MikroTik خوانده شوند. برای RouterOS 7 از API-SSL با گواهی معتبر استفاده کنید؛ تأیید گواهی و hostname به‌صورت پیش‌فرض فعال است و `MIKROTIK_SSL_VERIFY=false` فقط برای تست موقت و با هشدار در پنل مدیر در دسترس است؛ ربات روش ورود مدرن را فقط هنگام فعال بودن SSL فعال می‌کند و هرگز برای دور زدن خطای ورود، رمز API را بدون TLS ارسال نمی‌کند. Endpoint باید برای کاربران قابل دسترس باشد؛ اگر host API با endpoint عمومی فرق دارد، آن را در `WIREGUARD_ENDPOINT` تنظیم کنید. اتصال واقعی MikroTik در این workspace آزمایش نشده است؛ قبل از Production با یک router تست شده در lab بررسی کنید. کنترلر هر ۶۰ ثانیه counters را می‌خواند و در صورت اتمام حجم یا انقضا Peer را حذف و سرویس را غیرفعال می‌کند؛ renewal Peer را دوباره می‌سازد و quota را ریست می‌کند.
+Endpoint و Public Key سرور می‌توانند در تنظیمات شبکه وارد شوند یا برای محصول اول از interface MikroTik خوانده شوند. برای RouterOS 7 از API-SSL با گواهی معتبر استفاده کنید؛ تأیید گواهی و hostname به‌صورت پیش‌فرض فعال است و `MIKROTIK_SSL_VERIFY=false` فقط برای تست موقت و با هشدار در پنل مدیر در دسترس است. هر دو اتصال API و API-SSL از روش challenge-response استفاده می‌کنند و رمز API هرگز به‌صورت clear-text در فرمان login ارسال نمی‌شود. Endpoint باید برای کاربران قابل دسترس باشد؛ اگر host API با endpoint عمومی فرق دارد، آن را در `WIREGUARD_ENDPOINT` تنظیم کنید. اتصال واقعی MikroTik در این workspace آزمایش نشده است؛ قبل از Production با یک router تست شده در lab بررسی کنید. کنترلر هر ۶۰ ثانیه counters را می‌خواند و در صورت اتمام حجم یا انقضا Peer را حذف و سرویس را غیرفعال می‌کند؛ renewal Peer را دوباره می‌سازد و quota را ریست می‌کند.
+
+#### سرورهای چندگانه و Address pool
+
+از مسیر **`/admin` → سرورهای MikroTik** می‌توان چند RouterOS اضافه کرد. برای هر سرور Host، پورت جداگانه API و API-SSL، نام کاربری، رمز، interface و Address pool مستقل ذخیره می‌شود. دکمه‌های «تست API» و «تست API-SSL» اتصال را بدون تغییر تنظیمات ذخیره‌شده بررسی می‌کنند و دکمه‌های پروتکل، روش اتصال تولیدی آن سرور را تعیین می‌کنند. سرور انتخاب‌شده برای محصولات جدید مشخص است؛ ربات به‌صورت خودکار اولین سرور را انتخاب نمی‌کند.
+
+Address pool هر سرور برای تخصیص IP مشتریان همان سرور استفاده می‌شود. هنگام ساخت سرویس، `mikrotik_server_id` روی محصول و snapshot سرویس ثبت می‌شود؛ بنابراین تغییر سرور محصول برای محصولات آینده، سرویس‌های موجود، renewal یا polling ترافیک را به سرور دیگر reroute نمی‌کند. سرویس‌های legacy که snapshot ندارند از تنظیمات سراسری قدیمی استفاده می‌کنند. migration schema v3 این associationها و backup format 3 را به‌صورت additive مدیریت می‌کند و backupهای قدیمی همچنان قابل restore هستند.
 
 ## دستورهای تلگرام
 

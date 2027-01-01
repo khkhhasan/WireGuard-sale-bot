@@ -25,6 +25,7 @@ from .keyboards import (
     button,
     main_menu,
     markup,
+    mikrotik_servers_keyboard,
     orders_keyboard,
     products_keyboard,
     services_keyboard,
@@ -34,6 +35,7 @@ from .keyboards import (
 )
 from .models import (
     AuditLog,
+    MikroTikServer,
     Order,
     Product,
     Service,
@@ -49,7 +51,6 @@ from .runtime import (
     SENSITIVE_FIELDS,
     decrypt_setting_value,
     encrypt_setting_value,
-    get_provisioner_for_session,
     get_runtime_settings,
     set_runtime_setting,
 )
@@ -59,9 +60,11 @@ from .services import (
     approve_order,
     automatic_product_defaults,
     check_mikrotik_connection,
+    check_mikrotik_server_connection,
     close_ticket,
     create_automatic_product,
     create_card_order,
+    create_mikrotik_server,
     create_ticket,
     create_topup_order,
     get_or_create_user,
@@ -81,6 +84,18 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger(__name__)
 settings = get_settings()
 router = Router()
+
+
+class MikrotikServerForm(StatesGroup):
+    host = State()
+    api_port = State()
+    api_ssl_port = State()
+    username = State()
+    password = State()
+    wireguard_interface = State()
+    address_pool = State()
+
+
 _supervisor: BotSupervisor | None = None
 _traffic_task: asyncio.Task | None = None
 
@@ -282,8 +297,9 @@ async def wallet_buy_callback(callback: CallbackQuery) -> None:
     try:
         await ensure_user(callback.from_user)
         async with SessionLocal() as session:
-            provisioner = await get_provisioner_for_session(session)
-            service = await wallet_purchase(session, callback.from_user.id, product_id, provisioner)
+            service = await wallet_purchase(
+                session, callback.from_user.id, product_id
+            )
     except BusinessError as exc:
         await callback.message.answer(f"❌ {esc(exc)}")
         return
@@ -483,14 +499,10 @@ async def service_open_callback(callback: CallbackQuery) -> None:
     await callback.message.answer(text, reply_markup=service_keyboard(service))
 
 
-def config_link_text(uri: str) -> str:
-    """Return plain text so the URI is copied exactly, without HTML parsing."""
-    return (
-        "🔗 لینک WireGuard (قابل کپی)\n"
-        "⚠️ این لینک Private Key دارد؛ فقط برای صاحب سرویس نگه دارید و در گروه "
-        "یا چت عمومی ارسال نکنید.\n\n"
-        f"{uri}"
-    )
+CONFIG_SECURITY_WARNING = (
+    "⚠️ این لینک Private Key دارد؛ فقط برای صاحب سرویس نگه دارید و در گروه "
+    "یا چت عمومی ارسال نکنید."
+)
 
 
 async def send_config(bot: Bot, service: Service, *, owner_id: int) -> None:
@@ -513,13 +525,19 @@ async def send_config(bot: Bot, service: Service, *, owner_id: int) -> None:
         document=BufferedInputFile(
             config.encode(), filename=f"{service.service_ref}.conf"
         ),
+        # Keep the warning with the document, but leave the URI itself in its
+        # own plain-text message so Telegram clients can select and copy it.
+        caption=CONFIG_SECURITY_WARNING,
+        parse_mode=None,
+        protect_content=False,
     )
     await bot.send_message(
         chat_id=recipient_id,
-        text=config_link_text(uri),
-        # The bot has a global HTML default. Explicitly disable parsing here so
-        # the copyable URI is sent byte-for-byte rather than as HTML markup.
+        text=uri,
+        # The bot has a global HTML default. Explicitly disable parsing and
+        # content protection so the standalone URI is copied byte-for-byte.
         parse_mode=None,
+        protect_content=False,
         disable_web_page_preview=True,
     )
 
@@ -572,18 +590,15 @@ async def config_command(message: Message, command: CommandObject) -> None:
 async def renew_from_message(message: Message, user_id: int, service_ref: str) -> None:
     try:
         async with SessionLocal() as session:
-            provisioner = await get_provisioner_for_session(session)
-            service = await renew_service(
-                session, user_id, service_ref, provisioner=provisioner
-            )
+            service = await renew_service(session, user_id, service_ref)
         await message.answer(
             f"✅ تمدید موفق شد.\nشناسه: <code>{esc(service.service_ref)}</code>\n"
             f"انقضای جدید: {format_datetime(service.expires_at)}"
         )
     except BusinessError as exc:
         await message.answer(f"❌ {esc(exc)}")
-    except Exception:
-        logger.exception("Renewal failed")
+    except Exception as exc:  # noqa: BLE001 - never log raw renewal payloads
+        logger.warning("Renewal failed (%s)", type(exc).__name__)
         await message.answer("❌ تمدید با خطا مواجه شد.")
 
 
@@ -903,6 +918,245 @@ async def admin_command(message: Message) -> None:
         return
     await ensure_user(message.from_user)
     await admin_panel(message)
+
+
+@router.callback_query(F.data == "admin:mikrotik_servers")
+async def admin_mikrotik_servers_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(MikroTikServer).order_by(MikroTikServer.id)
+        )
+        servers = list(result.scalars())
+        runtime = await get_runtime_settings(session)
+    await edit_or_answer(
+        callback,
+        "سرورهای MikroTik:\nبرای هر سرور پورت API، API-SSL، نام کاربری، رمز و Address pool جداگانه وارد می‌شود."
+        + (
+            "\nسرور انتخاب‌شده برای محصولات جدید: #"
+            + str(runtime.mikrotik_server_id)
+            if runtime.mikrotik_server_id
+            else "\nسرور انتخاب نشده است؛ محصولات legacy از تنظیمات جهانی استفاده می‌کنند."
+        ),
+        mikrotik_servers_keyboard(servers, runtime.mikrotik_server_id),
+    )
+
+
+@router.callback_query(F.data.startswith("admin:mikrotik_server:"))
+async def admin_select_mikrotik_server(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    server_id = int(callback.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        server = await session.get(MikroTikServer, server_id)
+        if server is None or not server.is_active:
+            await callback.answer("سرور پیدا نشد یا غیرفعال است.", show_alert=True)
+            return
+        await set_runtime_setting(session, "mikrotik_server_id", str(server.id))
+        session.add(AuditLog(
+            admin_id=callback.from_user.id,
+            action="select_mikrotik_server",
+            target=str(server.id),
+            details="",
+        ))
+        await session.commit()
+    await callback.answer("این سرور برای محصولات جدید و سرویس‌های آینده انتخاب شد.")
+    # Build the refreshed list directly; do not answer the same callback twice.
+    async with SessionLocal() as session:
+        result = await session.execute(select(MikroTikServer).order_by(MikroTikServer.id))
+        servers = list(result.scalars())
+        runtime = await get_runtime_settings(session)
+    await edit_or_answer(
+        callback,
+        f"سرور {esc(server.host)} برای محصولات جدید انتخاب شد.",
+        mikrotik_servers_keyboard(servers, runtime.mikrotik_server_id),
+    )
+
+
+@router.callback_query(F.data.startswith("admin:mikrotik_server_protocol:"))
+async def admin_set_mikrotik_server_protocol(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    try:
+        _, server_id, method = callback.data.rsplit(":", 2)
+        server_id = int(server_id)
+    except ValueError:
+        await callback.answer("درخواست نامعتبر است.", show_alert=True)
+        return
+    if method not in {"api", "ssl"}:
+        await callback.answer("روش اتصال نامعتبر است.", show_alert=True)
+        return
+    use_ssl = method == "ssl"
+    async with SessionLocal() as session:
+        server = await session.get(MikroTikServer, server_id)
+        if server is None:
+            await callback.answer("سرور پیدا نشد.", show_alert=True)
+            return
+        server.use_ssl = use_ssl
+        session.add(AuditLog(
+            admin_id=callback.from_user.id,
+            action="set_mikrotik_server_protocol",
+            target=str(server.id),
+            details=method,
+        ))
+        await session.commit()
+    await callback.answer(
+        "روش اتصال تولیدی به API-SSL تغییر کرد." if use_ssl
+        else "روش اتصال تولیدی به API تغییر کرد."
+    )
+    async with SessionLocal() as session:
+        result = await session.execute(select(MikroTikServer).order_by(MikroTikServer.id))
+        servers = list(result.scalars())
+        runtime = await get_runtime_settings(session)
+    await edit_or_answer(
+        callback,
+        f"سرور {esc(server.host)}: روش تولیدی {method.upper()} انتخاب شد.",
+        mikrotik_servers_keyboard(servers, runtime.mikrotik_server_id),
+    )
+
+
+@router.callback_query(F.data == "admin:mikrotik_server_add:start")
+async def admin_add_mikrotik_server_start(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    await state.clear()
+    await state.set_state(MikrotikServerForm.host)
+    await callback.message.answer("Host یا IP سرور MikroTik را ارسال کنید:")
+
+
+@router.message(MikrotikServerForm.host)
+async def admin_add_mikrotik_host(message: Message, state: FSMContext) -> None:
+    host = (message.text or "").strip()
+    if (
+        not host
+        or "://" in host
+        or any(char in host for char in "/@?# \t\r\n")
+        or (host.count(":") == 1 and not host.startswith("["))
+    ):
+        await message.answer("Host معتبر نیست. فقط IP یا نام میزبان بدون پروتکل و port ارسال کنید.")
+        return
+    await state.update_data(host=host)
+    await state.set_state(MikrotikServerForm.api_port)
+    await message.answer("پورت API (پیش‌فرض 8728) را ارسال کنید:")
+
+
+@router.message(MikrotikServerForm.api_port)
+async def admin_add_mikrotik_api_port(message: Message, state: FSMContext) -> None:
+    try:
+        port = int((message.text or "").strip() or "8728")
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        await message.answer("پورت نامعتبر است؛ عدد 1 تا 65535 ارسال کنید.")
+        return
+    await state.update_data(api_port=port)
+    await state.set_state(MikrotikServerForm.api_ssl_port)
+    await message.answer("پورت API-SSL (پیش‌فرض 8729) را ارسال کنید:")
+
+
+@router.message(MikrotikServerForm.api_ssl_port)
+async def admin_add_mikrotik_ssl_port(message: Message, state: FSMContext) -> None:
+    try:
+        port = int((message.text or "").strip() or "8729")
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        await message.answer("پورت نامعتبر است؛ عدد 1 تا 65535 ارسال کنید.")
+        return
+    await state.update_data(api_ssl_port=port)
+    await state.set_state(MikrotikServerForm.username)
+    await message.answer("نام کاربری MikroTik را ارسال کنید:")
+
+
+@router.message(MikrotikServerForm.username)
+async def admin_add_mikrotik_username(message: Message, state: FSMContext) -> None:
+    username = (message.text or "").strip()
+    if not username:
+        await message.answer("نام کاربری نمی‌تواند خالی باشد.")
+        return
+    await state.update_data(username=username)
+    await state.set_state(MikrotikServerForm.password)
+    await message.answer("رمز عبور MikroTik را ارسال کنید. این رمز ذخیره و نمایش داده نمی‌شود:")
+
+
+@router.message(MikrotikServerForm.password)
+async def admin_add_mikrotik_password(message: Message, state: FSMContext) -> None:
+    password = message.text or ""
+    if not password:
+        await message.answer("رمز نمی‌تواند خالی باشد. دوباره ارسال کنید.")
+        return
+    # Delete immediately so the credential does not remain in the chat history.
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        logger.warning("Could not delete MikroTik password message")
+    await state.update_data(password=password)
+    await state.set_state(MikrotikServerForm.wireguard_interface)
+    await message.answer("نام interface WireGuard در RouterOS (مثلاً wireguard1) را ارسال کنید:")
+
+
+@router.message(MikrotikServerForm.wireguard_interface)
+async def admin_add_mikrotik_interface(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        await message.answer("⛔ دسترسی ندارید.")
+        return
+    interface = (message.text or "").strip()
+    if not interface or any(char in interface for char in " \t\r\n"):
+        await message.answer("نام interface معتبر نیست؛ فقط نام interface را ارسال کنید.")
+        return
+    await state.update_data(wireguard_interface=interface)
+    await state.set_state(MikrotikServerForm.address_pool)
+    await message.answer(
+        "Address pool اختصاصی این RouterOS را ارسال کنید (مثلاً 10.9.0.0/24):"
+    )
+
+
+@router.message(MikrotikServerForm.address_pool)
+async def admin_add_mikrotik_address_pool(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        await message.answer("⛔ دسترسی ندارید.")
+        return
+    data = await state.get_data()
+    address_pool = (message.text or "").strip()
+    try:
+        network = ipaddress.ip_network(address_pool, strict=False)
+        if network.num_addresses < 3:
+            raise ValueError
+    except ValueError:
+        await message.answer("Address pool معتبر نیست؛ یک CIDR با حداقل سه آدرس ارسال کنید.")
+        return
+    try:
+        async with SessionLocal() as session:
+            server = await create_mikrotik_server(
+                session,
+                message.from_user.id,
+                host=data["host"],
+                api_port=data["api_port"],
+                api_ssl_port=data["api_ssl_port"],
+                username=data["username"],
+                password=data["password"],
+                wireguard_interface=data["wireguard_interface"],
+                address_pool=str(network),
+            )
+    except (BusinessError, KeyError) as exc:
+        await message.answer(f"❌ {esc(exc) if isinstance(exc, BusinessError) else 'فرم incomplete'}")
+    else:
+        await message.answer(
+            f"✅ سرور {esc(server.host)} اضافه شد.\n"
+            f"Address pool: {esc(server.address_pool)}\n"
+            "Endpoint و Public Key هنگام ساخت محصول اتوماتیک از همین RouterOS خوانده می‌شوند."
+        )
+    finally:
+        await state.clear()
 
 
 @router.callback_query(F.data == "admin:open")
@@ -1236,8 +1490,7 @@ async def admin_order_approve_callback(callback: CallbackQuery) -> None:
     service = None
     try:
         async with SessionLocal() as session:
-            provisioner = await get_provisioner_for_session(session)
-            order = await approve_order(session, order_id, callback.from_user.id, provisioner)
+            order = await approve_order(session, order_id, callback.from_user.id)
             if order.kind == "purchase":
                 result = await session.execute(select(Service).where(Service.order_id == order.id))
                 service = result.scalar_one_or_none()
@@ -1687,7 +1940,8 @@ async def admin_mikrotik_settings_callback(callback: CallbackQuery) -> None:
     text = (
         "📡 <b>تنظیمات MikroTik</b>\n"
         f"Host: <code>{esc(runtime.mikrotik_host or '—')}</code>\n"
-        f"Port: <code>{runtime.mikrotik_port}</code>\n"
+        f"API Port: <code>{runtime.mikrotik_port}</code>\n"
+        f"API-SSL Port: <code>{runtime.mikrotik_ssl_port}</code>\n"
         f"Username: <code>{esc(runtime.mikrotik_username or '—')}</code>\n"
         f"Password: {'••••••' if runtime.mikrotik_password else '—'}\n"
         f"WireGuard interface: <code>{esc(runtime.mikrotik_wireguard_interface)}</code>\n"
@@ -1695,9 +1949,11 @@ async def admin_mikrotik_settings_callback(callback: CallbackQuery) -> None:
         f"تأیید گواهی: {'روشن' if runtime.mikrotik_ssl_verify else 'خاموش (تست موقت)'}"
     )
     keyboard = markup([
+        [button("مدیریت سرورهای چندگانه", "admin:mikrotik_servers")],
+        [button("Host", "admin:settings:edit:mikrotik_host")],
         [
-            button("Host", "admin:settings:edit:mikrotik_host"),
-            button("Port", "admin:settings:edit:mikrotik_port"),
+            button("API Port", "admin:settings:edit:mikrotik_port"),
+            button("API-SSL Port", "admin:settings:edit:mikrotik_ssl_port"),
         ],
         [
             button("Username", "admin:settings:edit:mikrotik_username"),
@@ -1708,7 +1964,10 @@ async def admin_mikrotik_settings_callback(callback: CallbackQuery) -> None:
             button("تغییر SSL", "admin:settings:toggle_mikrotik_ssl"),
             button("تأیید گواهی", "admin:settings:toggle_mikrotik_ssl_verify"),
         ],
-        [button("تست اتصال MikroTik", "admin:settings:test_mikrotik")],
+        [
+            button("تست API", "admin:settings:test_mikrotik_api"),
+            button("تست API-SSL", "admin:settings:test_mikrotik_ssl"),
+        ],
         back_row("admin:settings"),
     ])
     await edit_or_answer(callback, text, keyboard)
@@ -1810,31 +2069,78 @@ async def admin_toggle_mikrotik_ssl_verify_callback(callback: CallbackQuery) -> 
     )
 
 
-@router.callback_query(F.data == "admin:settings:test_mikrotik")
-async def admin_test_mikrotik_callback(callback: CallbackQuery) -> None:
+async def _run_mikrotik_connection_test(
+    callback: CallbackQuery, use_ssl: bool | None
+) -> None:
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
         return
-    await callback.answer("در حال تست اتصال MikroTik…")
+    label = "API-SSL" if use_ssl else "API" if use_ssl is False else "MikroTik"
+    await callback.answer(f"در حال تست {label}…")
     try:
         async with SessionLocal() as session:
             runtime = await get_runtime_settings(session)
-        await check_mikrotik_connection(runtime)
+        await check_mikrotik_connection(runtime, use_ssl=use_ssl)
     except BusinessError as exc:
-        text = f"❌ {esc(exc)}"
+        text = f"❌ {label}: {esc(exc)}"
     except Exception as exc:  # noqa: BLE001 - return a safe error without leaking payloads
         logger.warning(
             "MikroTik connection test callback failed (%s)", type(exc).__name__
         )
-        text = "❌ تست اتصال با خطای غیرمنتظره مواجه شد."
+        text = f"❌ تست {label} با خطای غیرمنتظره مواجه شد."
     else:
-        text = (
-            "✅ اتصال MikroTik و خواندن interface موفق بود؛ "
-            "محصول را دوباره امتحان کنید."
-        )
+        text = f"✅ تست اتصال {label} و خواندن interface موفق بود."
     await callback.message.answer(
         text, reply_markup=markup([back_row("admin:settings:mikrotik")])
     )
+
+
+@router.callback_query(F.data.startswith("admin:mikrotik_server_test:"))
+async def admin_test_selected_mikrotik_server(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    try:
+        _, server_id, method = callback.data.rsplit(":", 2)
+        if method not in {"api", "ssl"}:
+            raise ValueError
+        server_id = int(server_id)
+    except ValueError:
+        await callback.answer("درخواست تست نامعتبر است.", show_alert=True)
+        return
+    use_ssl = method == "ssl"
+    await callback.answer("در حال تست اتصال…")
+    try:
+        async with SessionLocal() as session:
+            server = await session.get(MikroTikServer, server_id)
+            if server is None:
+                raise BusinessError("سرور پیدا نشد.")
+            await check_mikrotik_server_connection(server, use_ssl=use_ssl)
+    except BusinessError as exc:
+        text = f"❌ {esc(exc)}"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Server test callback failed (%s)", type(exc).__name__)
+        text = "❌ تست اتصال با خطای غیرمنتظره مواجه شد."
+    else:
+        text = "✅ اتصال و خواندن public server specification موفق بود."
+    await callback.message.answer(
+        text, reply_markup=markup([back_row("admin:mikrotik_servers")])
+    )
+
+
+@router.callback_query(F.data == "admin:settings:test_mikrotik")
+async def admin_test_mikrotik_callback(callback: CallbackQuery) -> None:
+    await _run_mikrotik_connection_test(callback, use_ssl=None)
+
+
+@router.callback_query(F.data == "admin:settings:test_mikrotik_api")
+async def admin_test_mikrotik_api_callback(callback: CallbackQuery) -> None:
+    await _run_mikrotik_connection_test(callback, use_ssl=False)
+
+
+@router.callback_query(F.data == "admin:settings:test_mikrotik_ssl")
+async def admin_test_mikrotik_ssl_callback(callback: CallbackQuery) -> None:
+    await _run_mikrotik_connection_test(callback, use_ssl=True)
 
 
 @router.callback_query(F.data.startswith("admin:settings:edit:"))
@@ -1882,6 +2188,7 @@ async def runtime_setting_value_handler(message: Message, state: FSMContext) -> 
         return
     required_values = {
         "mikrotik_port",
+        "mikrotik_ssl_port",
         "wireguard_interface",
         "wireguard_address_pool",
         "wireguard_dns",
@@ -1891,7 +2198,7 @@ async def runtime_setting_value_handler(message: Message, state: FSMContext) -> 
         await message.answer("این مقدار نمی‌تواند خالی باشد.")
         return
     try:
-        if key == "mikrotik_port" and value:
+        if key in {"mikrotik_port", "mikrotik_ssl_port"} and value:
             port = int(value)
             if not 1 <= port <= 65535:
                 raise ValueError

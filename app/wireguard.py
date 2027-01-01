@@ -1,11 +1,14 @@
+import logging
 import subprocess
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import quote, urlencode
 
 from .config import Settings, get_settings
-from .models import Service
-from .security import decrypt_private_key
+from .models import MikroTikServer, Service
+from .security import decrypt_private_key, decrypt_secret
+
+logger = logging.getLogger(__name__)
 
 # The user-supplied URI format uses this MTU. It is intentionally URI-only:
 # Service has no MTU column and build_config remains unchanged.
@@ -121,29 +124,39 @@ class MikroTikProvisioner:
             import routeros_api
         except ImportError as exc:
             raise ProvisioningError("Install routeros-api to use MikroTik provisioning.") from exc
-        pool = routeros_api.RouterOsApiPool(
-            host=self.settings.mikrotik_host,
-            port=self.settings.mikrotik_port,
-            username=self.settings.mikrotik_username,
-            password=self.settings.mikrotik_password,
-            # RouterOS 6.43+ and v7 require the modern login method. Use it
-            # only over TLS; never send the API password in plaintext merely
-            # to work around an authentication failure.
-            plaintext_login=self.settings.mikrotik_use_ssl,
-            use_ssl=self.settings.mikrotik_use_ssl,
-            ssl_verify=self.settings.mikrotik_ssl_verify,
-        )
+        pool = None
         try:
+            pool = routeros_api.RouterOsApiPool(
+                host=self.settings.mikrotik_host,
+                port=(
+                    self.settings.mikrotik_ssl_port
+                    if self.settings.mikrotik_use_ssl
+                    else self.settings.mikrotik_port
+                ),
+                username=self.settings.mikrotik_username,
+                password=self.settings.mikrotik_password,
+                # Always use RouterOS's challenge-response login. In particular,
+                # the plain API port must never send the password as a clear-text
+                # /login command; API-SSL and API differ only in transport/port.
+                plaintext_login=False,
+                use_ssl=self.settings.mikrotik_use_ssl,
+                ssl_verify=self.settings.mikrotik_ssl_verify,
+                ssl_verify_hostname=self.settings.mikrotik_ssl_verify,
+            )
             api = pool.get_api()
-        except Exception as exc:
-            pool.disconnect()
+        except Exception as exc:  # noqa: BLE001 - sanitize routeros-api payloads
+            if pool is not None:
+                try:
+                    pool.disconnect()
+                except Exception:  # noqa: BLE001 - cleanup is best-effort
+                    logger.warning("MikroTik disconnect failed during cleanup")
             # routeros-api can include the complete /login command in its
-            # exception. Never propagate that payload: it may contain the API
-            # password, especially when modern login is used over TLS.
+            # exception. Never propagate that payload or its traceback.
+            logger.warning("MikroTik connection failed (%s)", type(exc).__name__)
             raise ProvisioningError(
                 "Could not connect to MikroTik; check API credentials, service, "
                 "and SSL/certificate settings."
-            ) from exc
+            ) from None
         return api, pool
 
     def provision(self, peer: PeerSpec) -> None:
@@ -162,8 +175,11 @@ class MikroTikProvisioner:
             })
         except ProvisioningError:
             raise
-        except Exception as exc:
-            raise ProvisioningError(f"MikroTik provisioning failed: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - sanitize routeros-api payloads
+            logger.warning("MikroTik provisioning failed (%s)", type(exc).__name__)
+            raise ProvisioningError(
+                "MikroTik provisioning failed; check the API connection and credentials."
+            ) from None
         finally:
             pool.disconnect()
 
@@ -174,8 +190,11 @@ class MikroTikProvisioner:
             for item in resource.get() or []:
                 if item.get("name") == peer.username:
                     resource.remove(**{".id": item[".id"]})
-        except Exception as exc:
-            raise ProvisioningError(f"MikroTik revocation failed: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - sanitize routeros-api payloads
+            logger.warning("MikroTik revocation failed (%s)", type(exc).__name__)
+            raise ProvisioningError(
+                "MikroTik revocation failed; check the API connection and credentials."
+            ) from None
         finally:
             pool.disconnect()
 
@@ -203,8 +222,11 @@ class MikroTikProvisioner:
             raise ProvisioningError("The MikroTik WireGuard peer was not found.")
         except ProvisioningError:
             raise
-        except Exception as exc:
-            raise ProvisioningError(f"Could not read MikroTik peer counters: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - sanitize routeros-api payloads
+            logger.warning("Could not read MikroTik peer counters (%s)", type(exc).__name__)
+            raise ProvisioningError(
+                "Could not read MikroTik peer counters; check the API connection."
+            ) from None
         finally:
             pool.disconnect()
 
@@ -247,12 +269,49 @@ class MikroTikProvisioner:
             )
         except ProvisioningError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - sanitize routeros-api payloads
             # RouterOS interface responses can contain sensitive fields; keep
             # raw API error payloads out of logs and Telegram errors.
-            raise ProvisioningError("Could not read MikroTik server settings.") from exc
+            logger.warning("Could not read MikroTik server settings (%s)", type(exc).__name__)
+            raise ProvisioningError("Could not read MikroTik server settings.") from None
         finally:
             pool.disconnect()
+
+
+def settings_for_mikrotik_server(
+    server: MikroTikServer, use_ssl: bool | None = None
+) -> Settings:
+    """Build an isolated Settings object for one stored MikroTik server."""
+    try:
+        password = decrypt_secret(server.password_encrypted)
+    except Exception as exc:
+        raise ProvisioningError(
+            "Could not decrypt MikroTik server credentials."
+        ) from exc
+    return Settings(
+        provisioner="mikrotik",
+        mikrotik_host=server.host,
+        mikrotik_port=server.api_port,
+        mikrotik_ssl_port=server.api_ssl_port,
+        mikrotik_server_id=server.id,
+        mikrotik_username=server.username,
+        mikrotik_password=password,
+        mikrotik_wireguard_interface=server.wireguard_interface,
+        mikrotik_use_ssl=server.use_ssl if use_ssl is None else use_ssl,
+        mikrotik_ssl_verify=server.ssl_verify,
+        # Server discovery always uses that server's own host/interface. A
+        # global legacy endpoint must never be mixed into another server.
+        wireguard_endpoint="",
+        wireguard_server_public_key="",
+    )
+
+
+def get_mikrotik_server_provisioner(
+    server: MikroTikServer, use_ssl: bool | None = None
+) -> MikroTikProvisioner:
+    return MikroTikProvisioner(
+        settings_for_mikrotik_server(server, use_ssl=use_ssl)
+    )
 
 
 def get_provisioner(settings: Settings | None = None) -> Provisioner:

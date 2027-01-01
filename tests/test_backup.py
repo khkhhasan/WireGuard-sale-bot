@@ -3,7 +3,7 @@ import stat
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -11,6 +11,7 @@ from app.backup import TABLES, BackupError, create_backup, restore_backup
 from app.models import (
     AuditLog,
     Base,
+    MikroTikServer,
     Order,
     Product,
     Service,
@@ -169,5 +170,79 @@ async def test_legacy_backup_restores_with_empty_ticket_tables(tmp_path):
             assert (await session.get(User, 42)) is not None
             assert await session.get(Ticket, 1) is None
             assert await session.get(TicketMessage, 1) is None
+    finally:
+        await engine.dispose()
+
+
+async def test_v3_backup_preserves_server_snapshot_and_address_pool(tmp_path):
+    factory, engine = await make_factory()
+    try:
+        await seed_all_tables(factory)
+        async with factory() as session:
+            server = MikroTikServer(
+                name="backup-router",
+                host="192.0.2.80",
+                api_port=18728,
+                api_ssl_port=18729,
+                username="backup-router-user",
+                password_encrypted=encrypt_secret("backup-router-password"),
+                wireguard_interface="wg-backup",
+                address_pool="10.80.0.0/29",
+                use_ssl=True,
+                ssl_verify=True,
+                is_active=True,
+            )
+            session.add(server)
+            await session.flush()
+            product = await session.scalar(select(Product).where(Product.name == "Plan"))
+            service = await session.scalar(
+                select(Service).where(Service.service_ref == "SVC-BACKUP")
+            )
+            product.mikrotik_server_id = server.id
+            service.mikrotik_server_id = server.id
+            await session.commit()
+            server_id = server.id
+
+        backup_path = tmp_path / "v3.bin"
+        async with factory() as session:
+            await create_backup(session, backup_path)
+        async with factory() as session:
+            await restore_backup(session, backup_path)
+            restored_server = await session.get(MikroTikServer, server_id)
+            assert restored_server.address_pool == "10.80.0.0/29"
+            product = await session.scalar(select(Product).where(Product.name == "Plan"))
+            service = await session.scalar(
+                select(Service).where(Service.service_ref == "SVC-BACKUP")
+            )
+            assert product.mikrotik_server_id == server_id
+            assert service.mikrotik_server_id == server_id
+    finally:
+        await engine.dispose()
+
+
+async def test_v2_backup_restores_with_null_server_snapshots(tmp_path):
+    factory, engine = await make_factory()
+    try:
+        await seed_all_tables(factory)
+        current = tmp_path / "current.bin"
+        async with factory() as session:
+            await create_backup(session, current)
+        payload = json.loads(decrypt_secret(current.read_text()))
+        payload["format"] = 2
+        payload["tables"].pop("mikrotik_servers")
+        for table in ("products", "services"):
+            for row in payload["tables"][table]:
+                row.pop("mikrotik_server_id", None)
+        legacy = tmp_path / "v2.bin"
+        legacy.write_text(encrypt_secret(json.dumps(payload)), encoding="utf-8")
+
+        async with factory() as session:
+            await restore_backup(session, legacy)
+            product = await session.scalar(select(Product).where(Product.name == "Plan"))
+            service = await session.scalar(
+                select(Service).where(Service.service_ref == "SVC-BACKUP")
+            )
+            assert product.mikrotik_server_id is None
+            assert service.mikrotik_server_id is None
     finally:
         await engine.dispose()

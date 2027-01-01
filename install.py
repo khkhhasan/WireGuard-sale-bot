@@ -287,6 +287,8 @@ def prompt_basic_configuration(
         "WIREGUARD_DNS": "1.1.1.1",
         "MIKROTIK_HOST": "",
         "MIKROTIK_PORT": "8728",
+        "MIKROTIK_SSL_PORT": "8729",
+        "MIKROTIK_SERVER_ID": "",
         "MIKROTIK_USERNAME": "",
         "MIKROTIK_PASSWORD": "",
         "MIKROTIK_WIREGUARD_INTERFACE": "wireguard1",

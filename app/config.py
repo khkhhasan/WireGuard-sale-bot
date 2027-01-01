@@ -22,6 +22,8 @@ class Settings(BaseSettings):
 
     mikrotik_host: str = ""
     mikrotik_port: int = 8728
+    mikrotik_ssl_port: int = 8729
+    mikrotik_server_id: int | None = None
     mikrotik_username: str = ""
     mikrotik_password: str = ""
     mikrotik_wireguard_interface: str = "wireguard1"
@@ -40,9 +42,9 @@ class Settings(BaseSettings):
     bank_account_name: str = ""
     bank_description: str = ""
 
-    @field_validator("default_product_price", mode="before")
+    @field_validator("default_product_price", "mikrotik_server_id", mode="before")
     @classmethod
-    def empty_default_price_is_unset(cls, value):
+    def empty_optional_number_is_unset(cls, value):
         return None if value in (None, "") else value
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

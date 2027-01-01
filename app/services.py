@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .compat import UTC
 from .models import (
     AuditLog,
+    MikroTikServer,
     Order,
     Product,
     Service,
@@ -21,9 +22,16 @@ from .models import (
     User,
     utcnow,
 )
-from .runtime import get_runtime_settings
+from .runtime import (
+    get_active_mikrotik_server,
+    get_provisioner_for_product,
+    get_provisioner_for_service,
+    get_runtime_settings,
+    set_runtime_setting,
+)
 from .security import (
     encrypt_private_key,
+    encrypt_secret,
     generate_wireguard_keypair,
     new_reference,
     new_username,
@@ -100,11 +108,12 @@ def validate_product_public_key(value: str) -> str:
     return value
 
 
-async def _discover_mikrotik_server(runtime):
+async def _discover_mikrotik_server(runtime, provisioner=None):
     if runtime.provisioner.lower() != "mikrotik":
         return None
     try:
-        provisioner = get_provisioner(runtime)
+        if provisioner is None:
+            provisioner = get_provisioner(runtime)
         if not hasattr(provisioner, "read_server_spec"):
             return None
         return await asyncio.to_thread(provisioner.read_server_spec)
@@ -118,8 +127,15 @@ async def _discover_mikrotik_server(runtime):
         ) from exc
 
 
-async def check_mikrotik_connection(runtime) -> None:
-    """Run the read-only MikroTik connection check without exposing secrets."""
+async def check_mikrotik_connection(runtime, use_ssl: bool | None = None) -> None:
+    """Run a read-only check without saving any SSL/port overrides.
+
+    ``use_ssl`` is an in-memory test override. The API test uses the modern
+    login path already used by the provisioner; it never switches the saved
+    production setting or sends a plaintext password deliberately.
+    """
+    if use_ssl is not None:
+        runtime = runtime.model_copy(update={"mikrotik_use_ssl": use_ssl})
     if runtime.provisioner.lower() != "mikrotik":
         raise BusinessError(
             "Provisioner روی MikroTik تنظیم نشده است؛ ابتدا حالت MikroTik را انتخاب کنید."
@@ -148,13 +164,100 @@ async def check_mikrotik_connection(runtime) -> None:
         ) from exc
 
 
-async def automatic_product_defaults(session: AsyncSession) -> dict[str, object]:
-    """Resolve non-form product fields without asking the administrator.
+async def check_mikrotik_server_connection(server, use_ssl: bool) -> None:
+    """Test one stored server without changing its saved configuration."""
+    label = "API-SSL" if use_ssl else "API"
+    try:
+        from .wireguard import get_mikrotik_server_provisioner
 
-    Explicit network defaults win. If they are not configured, the most recent
-    product is used as a template. A partial explicit override or a first
-    product without a template can be completed from MikroTik discovery; an
-    explicit public endpoint may intentionally override the API host.
+        provisioner = get_mikrotik_server_provisioner(server, use_ssl=use_ssl)
+        if not hasattr(provisioner, "read_server_spec"):
+            raise BusinessError("این سرور امکان خواندن تنظیمات MikroTik را ندارد.")
+        await asyncio.to_thread(provisioner.read_server_spec)
+    except BusinessError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "MikroTik server connection test failed (%s)", type(exc).__name__
+        )
+        raise BusinessError(
+            f"تست {label} ناموفق بود؛ Host، پورت، نام کاربری/رمز، "
+            "دسترسی API و نام interface را بررسی کنید."
+        ) from exc
+
+
+async def create_mikrotik_server(
+    session: AsyncSession,
+    admin_id: int,
+    *,
+    host: str,
+    api_port: int,
+    api_ssl_port: int,
+    username: str,
+    password: str,
+    wireguard_interface: str,
+    address_pool: str | None = None,
+) -> MikroTikServer:
+    """Create an independent server with encrypted API credentials."""
+    host = host.strip()
+    username = username.strip()
+    wireguard_interface = wireguard_interface.strip()
+    if (
+        not host
+        or "://" in host
+        or any(char in host for char in "/@?# \t\r\n")
+        or (host.count(":") == 1 and not host.startswith("["))
+    ):
+        raise BusinessError("Host MikroTik معتبر نیست؛ port را جداگانه وارد کنید.")
+    if not username or not password or not wireguard_interface:
+        raise BusinessError("نام کاربری، رمز و interface MikroTik الزامی است.")
+    for port in (api_port, api_ssl_port):
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            raise BusinessError("پورت API و API-SSL باید بین 1 تا 65535 باشد.")
+    if address_pool is not None:
+        address_pool = address_pool.strip()
+        try:
+            network = ipaddress.ip_network(address_pool, strict=False)
+        except ValueError as exc:
+            raise BusinessError("Address pool باید یک CIDR معتبر باشد.") from exc
+        if network.num_addresses < 3:
+            raise BusinessError("Address pool باید حداقل سه آدرس داشته باشد.")
+        address_pool = str(network)
+    server = MikroTikServer(
+        name=host,
+        host=host,
+        api_port=api_port,
+        api_ssl_port=api_ssl_port,
+        username=username,
+        password_encrypted=encrypt_secret(password),
+        wireguard_interface=wireguard_interface,
+        address_pool=address_pool,
+        use_ssl=True,
+        ssl_verify=True,
+        is_active=True,
+    )
+    session.add(server)
+    await session.flush()
+    # New products use the newly added server automatically. Existing products
+    # retain their original server association or legacy fallback.
+    await set_runtime_setting(session, "mikrotik_server_id", str(server.id))
+    await set_runtime_setting(session, "provisioner", "mikrotik")
+    session.add(AuditLog(
+        admin_id=admin_id,
+        action="add_mikrotik_server",
+        target=str(server.id),
+        details=f"api_port={api_port}; api_ssl_port={api_ssl_port}",
+    ))
+    await session.commit()
+    return server
+
+
+async def automatic_product_defaults(session: AsyncSession) -> dict[str, object]:
+    """Resolve product fields without asking for Endpoint or Public Key.
+
+    A selected MikroTik server is authoritative for new products. Legacy
+    products without a server association continue to use the old runtime
+    settings and previous-product template behavior.
     """
     runtime = await get_runtime_settings(session)
     latest = await session.scalar(select(Product).order_by(Product.id.desc()).limit(1))
@@ -166,10 +269,37 @@ async def automatic_product_defaults(session: AsyncSession) -> dict[str, object]
     else:
         price = 0
 
+    server = await get_active_mikrotik_server(session, runtime=runtime)
+    if server is None and latest is not None and latest.mikrotik_server_id is not None:
+        server = await session.get(MikroTikServer, latest.mikrotik_server_id)
+
     endpoint = runtime.wireguard_endpoint
     server_key = runtime.wireguard_server_public_key
-    if not endpoint and not server_key and latest is not None:
-        # Reuse a known-good server template when no explicit override exists.
+    if server is not None:
+        from .wireguard import (
+            get_mikrotik_server_provisioner,
+            settings_for_mikrotik_server,
+        )
+
+        if latest is not None and latest.mikrotik_server_id == server.id:
+            # Reuse a template only from the same router, and only for fields
+            # the administrator has not explicitly overridden.
+            endpoint = endpoint or latest.endpoint
+            server_key = server_key or latest.server_public_key
+        # A different server's template is never copied. Explicit global
+        # overrides remain explicit administrator input; otherwise discovery
+        # below obtains both values from the selected router.
+        if not endpoint or not server_key:
+            server_runtime = settings_for_mikrotik_server(server)
+            provisioner = get_mikrotik_server_provisioner(server)
+            discovered = await _discover_mikrotik_server(
+                server_runtime, provisioner=provisioner
+            )
+            if discovered is not None:
+                endpoint = endpoint or discovered.endpoint
+                server_key = server_key or discovered.public_key
+    elif not endpoint and not server_key and latest is not None:
+        # Reuse a known-good legacy server template when no override exists.
         endpoint = latest.endpoint
         server_key = latest.server_public_key
     elif not endpoint or not server_key:
@@ -198,6 +328,7 @@ async def automatic_product_defaults(session: AsyncSession) -> dict[str, object]
         "endpoint": endpoint,
         "server_public_key": server_key,
         "dns": runtime.wireguard_dns,
+        "mikrotik_server_id": server.id if server is not None else None,
     }
 
 
@@ -215,6 +346,7 @@ async def create_automatic_product(
     defaults = await automatic_product_defaults(session)
     traffic_label = "نامحدود" if traffic_mb == 0 else f"{traffic_mb:,} مگابایت"
     product = Product(
+        mikrotik_server_id=defaults["mikrotik_server_id"],
         name=f"WireGuard · {days} روز",
         description=f"سرویس خودکار WireGuard\nمدت: {days} روز\nحجم: {traffic_label}",
         price_toman=defaults["price_toman"],
@@ -238,10 +370,20 @@ async def create_automatic_product(
     return product
 
 
-async def _allocate_address(session: AsyncSession) -> str:
-    """Allocate a unique client address, reserving the first host as gateway."""
+async def _allocate_address(session: AsyncSession, server_id: int | None = None) -> str:
+    """Allocate a unique client address, reserving the first host as gateway.
+
+    Server-backed products use their own pool when configured. The legacy
+    global pool remains the fallback and is also used for old services.
+    """
     runtime_settings = await get_runtime_settings(session)
-    network = ipaddress.ip_network(runtime_settings.wireguard_address_pool, strict=False)
+    address_pool = runtime_settings.wireguard_address_pool
+    if server_id is not None:
+        server = await session.get(MikroTikServer, server_id)
+        if server is None:
+            raise BusinessError("MikroTik server not found.")
+        address_pool = server.address_pool or address_pool
+    network = ipaddress.ip_network(address_pool, strict=False)
     result = await session.execute(select(Service.address))
     used: set[str] = set()
     for value in result.scalars():
@@ -261,11 +403,13 @@ async def _allocate_address(session: AsyncSession) -> str:
 
 async def _new_service(session: AsyncSession, user: User, product: Product, order: Order) -> Service:
     public_key, private_key = generate_wireguard_keypair()
-    address = await _allocate_address(session)
+    server_id = getattr(product, "mikrotik_server_id", None)
+    address = await _allocate_address(session, server_id)
     return Service(
         service_ref=new_reference("SVC"),
         user_id=user.telegram_id,
         product_id=product.id,
+        mikrotik_server_id=server_id,
         order_id=order.id,
         username=new_username(),
         public_key=public_key,
@@ -310,7 +454,7 @@ async def _rollback_and_revoke(session: AsyncSession, provisioner: Provisioner, 
         except Exception as exc:  # noqa: BLE001 - preserve the original purchase error
             # The original error is more useful to the caller. The order remains
             # pending/failed and can be reviewed by an administrator.
-            logger.warning("Could not revoke peer after rollback: %s", exc)
+            logger.warning("Could not revoke peer after rollback (%s)", type(exc).__name__)
 
 
 async def create_card_order(session: AsyncSession, user_id: int, product_id: int) -> Order:
@@ -352,10 +496,12 @@ async def wallet_purchase(
     session: AsyncSession,
     user_id: int,
     product_id: int,
-    provisioner: Provisioner,
+    provisioner: Provisioner | None = None,
 ) -> Service:
     user = _validate_user(await session.get(User, user_id))
     product = _validate_product(await session.get(Product, product_id))
+    if provisioner is None:
+        provisioner = await get_provisioner_for_product(session, product)
     peer: PeerSpec | None = None
     provisioned = False
     try:
@@ -415,7 +561,7 @@ async def approve_order(
     session: AsyncSession,
     order_id: int,
     admin_id: int,
-    provisioner: Provisioner,
+    provisioner: Provisioner | None = None,
 ) -> Order:
     # Claim the order atomically so two admin callbacks cannot credit or
     # provision the same order twice.
@@ -455,6 +601,8 @@ async def approve_order(
             ))
         elif order.kind == "purchase":
             product = _validate_product(await session.get(Product, order.product_id))
+            if provisioner is None:
+                provisioner = await get_provisioner_for_product(session, product)
             service = await _new_service(session, user, product, order)
             session.add(service)
             await session.flush()
@@ -540,7 +688,7 @@ async def _reset_traffic_accounting(
     try:
         stats = await asyncio.to_thread(provisioner.read_peer_stats, _peer(service))
     except Exception as exc:  # noqa: BLE001 - renewal must not be lost due to stats
-        logger.warning("Could not snapshot counters during renewal: %s", exc)
+        logger.warning("Could not snapshot counters during renewal (%s)", type(exc).__name__)
         return
     session.add(ServiceTrafficState(
         service_id=service.id,
@@ -565,9 +713,13 @@ async def renew_service(
     service = result.scalar_one_or_none()
     if service is None:
         raise BusinessError("Service not found.")
+    product = _validate_product(await session.get(Product, service.product_id))
+    if provisioner is None:
+        # Renewal must use the server captured when this service was created,
+        # not the product's current server assignment.
+        provisioner = await get_provisioner_for_service(session, service)
     if not service.is_active and provisioner is None:
         raise BusinessError("A provisioner is required to restore an inactive service.")
-    product = _validate_product(await session.get(Product, service.product_id))
     peer = _peer(service)
     provisioned = False
     try:

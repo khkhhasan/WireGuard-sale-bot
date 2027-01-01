@@ -9,6 +9,7 @@ from app.bot import (
     admin_order_approve_callback,
     admin_refresh_callback,
     admin_test_mikrotik_callback,
+    admin_test_selected_mikrotik_server,
     make_dispatcher,
     router,
     send_config,
@@ -51,6 +52,41 @@ def test_mikrotik_connection_test_handler_is_registered():
         handler.callback is admin_test_mikrotik_callback
         for handler in router.callback_query.handlers
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "expected_ssl"), [("api", False), ("ssl", True)])
+async def test_per_server_connection_test_preserves_selected_transport(
+    monkeypatch, method, expected_ssl
+):
+    server = SimpleNamespace(id=7, host="192.0.2.7")
+
+    class ServerSession:
+        async def get(self, _model, server_id):
+            assert server_id == 7
+            return server
+
+    monkeypatch.setattr(
+        "app.bot.SessionLocal", lambda: _SessionContext(ServerSession())
+    )
+    monkeypatch.setattr("app.bot.is_admin", lambda user_id: user_id == 1)
+    calls = []
+
+    async def fake_check(received_server, use_ssl):
+        calls.append((received_server, use_ssl))
+
+    monkeypatch.setattr("app.bot.check_mikrotik_server_connection", fake_check)
+    bot = _RecordingBot()
+    callback = _RecordingCallback(
+        bot,
+        user_id=1,
+        data=f"admin:mikrotik_server_test:7:{method}",
+    )
+
+    await admin_test_selected_mikrotik_server(callback)
+
+    assert calls == [(server, expected_ssl)]
+    assert "✅" in callback.message.answers[-1][0]
 
 
 class _Session:
@@ -189,16 +225,10 @@ def _patch_wallet_purchase(monkeypatch, service):
     async def fake_ensure_user(_user):
         return None
 
-    async def fake_provisioner(_session):
-        return object()
-
     async def fake_purchase(*_args):
         return service
 
     monkeypatch.setattr("app.bot.ensure_user", fake_ensure_user)
-    monkeypatch.setattr(
-        "app.bot.get_provisioner_for_session", fake_provisioner
-    )
     monkeypatch.setattr("app.bot.wallet_purchase", fake_purchase)
 
 
@@ -208,15 +238,9 @@ def _patch_admin_order(monkeypatch, service, order):
         "app.bot.SessionLocal", lambda: _SessionContext(session)
     )
 
-    async def fake_provisioner(_session):
-        return object()
-
     async def fake_approve(*_args):
         return order
 
-    monkeypatch.setattr(
-        "app.bot.get_provisioner_for_session", fake_provisioner
-    )
     monkeypatch.setattr("app.bot.approve_order", fake_approve)
     monkeypatch.setattr("app.bot.is_admin", lambda user_id: user_id == 1)
 
@@ -234,11 +258,14 @@ async def test_send_config_sends_both_artifacts_only_to_owner(monkeypatch):
     assert document_chat == 42
     assert document.data == _TEST_CONFIG.encode()
     assert document.filename == "SVC-TEST.conf"
+    assert "Private Key" in bot.documents[0][2]["caption"]
+    assert bot.documents[0][2]["protect_content"] is False
     assert len(bot.messages) == 1
     message_chat, text, kwargs = bot.messages[0]
     assert message_chat == 42
-    assert _TEST_URI in text
+    assert text == _TEST_URI
     assert kwargs["parse_mode"] is None
+    assert kwargs["protect_content"] is False
     assert kwargs["disable_web_page_preview"] is True
 
 
@@ -282,6 +309,7 @@ async def test_wallet_purchase_delivers_to_owner_not_trigger_group(monkeypatch):
     assert len(uri_messages) == 1
     assert uri_messages[0][0] == 42
     assert uri_messages[0][2]["parse_mode"] is None
+    assert uri_messages[0][2]["protect_content"] is False
     assert all(chat_id != -100500 for chat_id, *_ in bot.documents)
     assert all(chat_id != -100500 for chat_id, *_ in bot.messages)
     assert all(

@@ -31,6 +31,7 @@ def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
 def admin_menu() -> InlineKeyboardMarkup:
     return markup([
         [button("📦 محصولات", "admin:products")],
+        [button("🖧 سرورهای MikroTik", "admin:mikrotik_servers")],
         [button("🧾 سفارش‌ها", "admin:orders")],
         [button("🎫 تیکت‌ها", "admin:tickets")],
         [button("👥 کاربران", "admin:users")],
@@ -50,6 +51,35 @@ def products_keyboard(products, admin: bool = False) -> InlineKeyboardMarkup:
     if admin:
         rows.append([button("➕ افزودن محصول", "admin:add_product")])
     rows.append(back_row("admin:open" if admin else "menu:main"))
+    return markup(rows)
+
+
+def mikrotik_servers_keyboard(servers, selected_id: int | None = None):
+    rows = []
+    for server in servers:
+        marker = " ✅" if server.id == selected_id else ""
+        rows.extend([
+            button(
+                f"{marker} {server.host} · API {server.api_port} · SSL {server.api_ssl_port}",
+                f"admin:mikrotik_server:{server.id}",
+            ),
+            [
+                button("تست API", f"admin:mikrotik_server_test:{server.id}:api"),
+                button("تست API-SSL", f"admin:mikrotik_server_test:{server.id}:ssl"),
+            ],
+            [
+                button(
+                    ("✅ " if not server.use_ssl else "") + "API",
+                    f"admin:mikrotik_server_protocol:{server.id}:api",
+                ),
+                button(
+                    ("✅ " if server.use_ssl else "") + "API-SSL",
+                    f"admin:mikrotik_server_protocol:{server.id}:ssl",
+                ),
+            ],
+        ])
+    rows.append([button("➕ افزودن سرور", "admin:mikrotik_server_add:start")])
+    rows.append(back_row("admin:open"))
     return markup(rows)
 
 

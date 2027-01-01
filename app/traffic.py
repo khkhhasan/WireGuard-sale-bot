@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .compat import UTC
 from .models import Service, ServiceTrafficState, utcnow
-from .runtime import get_runtime_settings
+from .runtime import get_provisioner_for_service, get_runtime_settings
 from .wireguard import PeerSpec, PeerStats, Provisioner, get_provisioner
 
 logger = logging.getLogger(__name__)
@@ -82,8 +82,8 @@ class TrafficController:
                 await self.sync_once()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("Traffic controller poll failed")
+            except Exception as exc:  # noqa: BLE001 - keep polling after a failed poll
+                logger.warning("Traffic controller poll failed (%s)", type(exc).__name__)
             await asyncio.sleep(self._poll_interval)
 
     async def sync_once(self) -> None:
@@ -96,11 +96,9 @@ class TrafficController:
         async with self._lock:
             async with self._session_factory() as session:
                 runtime = await get_runtime_settings(session)
-                # The focused controller is intentionally MikroTik-specific;
-                # local provisioning retains its existing behavior.
-                if runtime.provisioner.lower() != "mikrotik":
-                    return
-                provisioner = self._provisioner_factory(runtime)
+                # Server-associated services are polled through their saved
+                # snapshot even when the legacy global provisioner is local or
+                # unset. Only unassociated legacy services use the global gate.
                 result = await session.execute(
                     select(Service.id).where(Service.is_active.is_(True))
                 )
@@ -112,6 +110,17 @@ class TrafficController:
                     if service is None or not service.is_active:
                         continue
                     try:
+                        server_id = getattr(service, "mikrotik_server_id", None)
+                        if server_id is not None:
+                            provisioner = await get_provisioner_for_service(
+                                session, service
+                            )
+                        elif runtime.provisioner.lower() == "mikrotik":
+                            provisioner = self._provisioner_factory(runtime)
+                        else:
+                            # Preserve the old behavior for legacy local or
+                            # unconfigured installations.
+                            continue
                         outcome = await self.sync_service(
                             session, service, provisioner
                         )
@@ -122,10 +131,12 @@ class TrafficController:
                                 service.service_ref,
                                 outcome,
                             )
-                    except Exception:
+                    except Exception as exc:  # noqa: BLE001 - isolate each service poll
                         await session.rollback()
-                        logger.exception(
-                            "Could not synchronize service %s", service_id
+                        logger.warning(
+                            "Could not synchronize service %s (%s)",
+                            service_id,
+                            type(exc).__name__,
                         )
 
     async def sync_service(

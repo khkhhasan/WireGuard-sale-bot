@@ -3,7 +3,7 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import Settings
-from .models import Setting
+from .models import MikroTikServer, Product, Service, Setting
 from .security import decrypt_secret, encrypt_secret
 
 RUNTIME_FIELDS = (
@@ -13,6 +13,8 @@ RUNTIME_FIELDS = (
     "wireguard_dns",
     "mikrotik_host",
     "mikrotik_port",
+    "mikrotik_ssl_port",
+    "mikrotik_server_id",
     "mikrotik_username",
     "mikrotik_password",
     "mikrotik_wireguard_interface",
@@ -37,6 +39,7 @@ EDITABLE_RUNTIME_FIELDS = frozenset(
         "wireguard_dns",
         "mikrotik_host",
         "mikrotik_port",
+        "mikrotik_ssl_port",
         "mikrotik_username",
         "mikrotik_password",
         "mikrotik_wireguard_interface",
@@ -70,9 +73,9 @@ async def get_runtime_settings(session: AsyncSession) -> Settings:
         row = await session.get(Setting, field)
         if row is not None:
             value = decrypt_setting_value(field, row.value)
-            # An empty optional numeric setting means "not set", rather than
-            # being passed to Pydantic as an invalid integer.
-            if field == "default_product_price" and value == "":
+            # Empty optional numeric settings mean "not set", rather than
+            # being passed to Pydantic as invalid integers.
+            if field in {"default_product_price", "mikrotik_server_id"} and value == "":
                 continue
             overrides[field] = value
     # Init values take precedence over .env; unset fields keep their environment
@@ -94,9 +97,71 @@ async def set_runtime_setting(session: AsyncSession, key: str, value: str) -> Se
     return row
 
 
-async def get_provisioner_for_session(session: AsyncSession):
-    # Imported lazily to avoid a module cycle: wireguard -> models/security,
-    # while services -> runtime -> (lazily) wireguard.
+async def get_active_mikrotik_server(
+    session: AsyncSession, runtime: Settings | None = None
+) -> MikroTikServer | None:
+    """Return the explicitly selected active server, if one is selected.
+
+    There is deliberately no "first server" fallback: with multiple routers,
+    silently choosing one could provision a peer on the wrong RouterOS. The
+    server manager sets ``mikrotik_server_id`` when an administrator selects a
+    server. Legacy installations have no selected ID and retain their old
+    global-settings behavior.
+    """
+    runtime = runtime or await get_runtime_settings(session)
+    if runtime.mikrotik_server_id is None:
+        return None
+    server = await session.get(MikroTikServer, runtime.mikrotik_server_id)
+    if server is None or not server.is_active:
+        raise ValueError("The selected MikroTik server is missing or inactive.")
+    return server
+
+
+async def get_provisioner_for_server_id(
+    session: AsyncSession, server_id: int, *, require_active: bool = False
+):
+    server = await session.get(MikroTikServer, server_id)
+    if server is None:
+        raise ValueError("MikroTik server not found.")
+    if require_active and not server.is_active:
+        raise ValueError("MikroTik server is inactive.")
+    # Imported lazily to avoid a module cycle.
+    from .wireguard import get_mikrotik_server_provisioner
+
+    return get_mikrotik_server_provisioner(server)
+
+
+async def get_provisioner_for_product(
+    session: AsyncSession, product: Product, *, require_active: bool = True
+):
+    server_id = getattr(product, "mikrotik_server_id", None)
+    if server_id is not None:
+        return await get_provisioner_for_server_id(
+            session, server_id, require_active=require_active
+        )
+    # Products created before server management keep their legacy behavior.
     from .wireguard import get_provisioner
 
     return get_provisioner(await get_runtime_settings(session))
+
+
+async def get_provisioner_for_service(session: AsyncSession, service: Service):
+    # Use the snapshot, not the product's current server. Reassigning a product
+    # for future purchases must never reroute an existing service.
+    server_id = getattr(service, "mikrotik_server_id", None)
+    if server_id is not None:
+        return await get_provisioner_for_server_id(session, server_id)
+    from .wireguard import get_provisioner
+
+    return get_provisioner(await get_runtime_settings(session))
+
+
+async def get_provisioner_for_session(session: AsyncSession):
+    """Compatibility helper for callers that do not have a product/service."""
+    from .wireguard import get_mikrotik_server_provisioner, get_provisioner
+
+    runtime = await get_runtime_settings(session)
+    server = await get_active_mikrotik_server(session, runtime=runtime)
+    if server is not None:
+        return get_mikrotik_server_provisioner(server)
+    return get_provisioner(runtime)
