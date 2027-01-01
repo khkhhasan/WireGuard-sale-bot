@@ -88,3 +88,42 @@ def test_mikrotik_reads_public_server_spec_without_private_key(monkeypatch):
     assert spec.public_key == public_key
     assert not hasattr(spec, "private_key")
     assert pool.disconnected
+
+
+@pytest.mark.parametrize(
+    ("use_ssl", "expected_plaintext_login"),
+    [(False, False), (True, True)],
+)
+def test_mikrotik_modern_login_requires_tls_and_errors_are_sanitized(
+    monkeypatch, use_ssl, expected_plaintext_login
+):
+    captured = {}
+
+    class FailingPool:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.disconnected = False
+
+        def get_api(self):
+            # Simulate a library error containing a login command. It must not
+            # be propagated to logs or Telegram error messages.
+            raise RuntimeError("login =password=do-not-leak")
+
+        def disconnect(self):
+            self.disconnected = True
+
+    monkeypatch.setattr("routeros_api.RouterOsApiPool", FailingPool)
+    provisioner = MikroTikProvisioner(Settings(
+        provisioner="mikrotik",
+        mikrotik_host="192.0.2.10",
+        mikrotik_username="api-user",
+        mikrotik_password="do-not-leak",
+        mikrotik_use_ssl=use_ssl,
+    ))
+
+    with pytest.raises(ProvisioningError) as exc_info:
+        provisioner._connect()
+
+    assert captured["use_ssl"] is use_ssl
+    assert captured["plaintext_login"] is expected_plaintext_login
+    assert "do-not-leak" not in str(exc_info.value)

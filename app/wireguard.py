@@ -121,13 +121,23 @@ class MikroTikProvisioner:
             port=self.settings.mikrotik_port,
             username=self.settings.mikrotik_username,
             password=self.settings.mikrotik_password,
+            # RouterOS 6.43+ and v7 require the modern login method. Use it
+            # only over TLS; never send the API password in plaintext merely
+            # to work around an authentication failure.
+            plaintext_login=self.settings.mikrotik_use_ssl,
             use_ssl=self.settings.mikrotik_use_ssl,
         )
         try:
             api = pool.get_api()
         except Exception as exc:
             pool.disconnect()
-            raise ProvisioningError(f"Could not connect to MikroTik: {exc}") from exc
+            # routeros-api can include the complete /login command in its
+            # exception. Never propagate that payload: it may contain the API
+            # password, especially when modern login is used over TLS.
+            raise ProvisioningError(
+                "Could not connect to MikroTik; check API credentials, service, "
+                "and SSL/certificate settings."
+            ) from exc
         return api, pool
 
     def provision(self, peer: PeerSpec) -> None:
