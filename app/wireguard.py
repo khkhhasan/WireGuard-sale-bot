@@ -135,10 +135,11 @@ class MikroTikProvisioner:
                 ),
                 username=self.settings.mikrotik_username,
                 password=self.settings.mikrotik_password,
-                # Always use RouterOS's challenge-response login. In particular,
-                # the plain API port must never send the password as a clear-text
-                # /login command; API-SSL and API differ only in transport/port.
-                plaintext_login=False,
+                # Newer RouterOS releases may reject the legacy challenge-response
+                # login.  Use plaintext credentials only inside the encrypted
+                # API-SSL tunnel.  Never send a clear-text /login password on the
+                # non-SSL API port; retain legacy auth there for older routers.
+                plaintext_login=self.settings.mikrotik_use_ssl,
                 use_ssl=self.settings.mikrotik_use_ssl,
                 ssl_verify=self.settings.mikrotik_ssl_verify,
                 ssl_verify_hostname=self.settings.mikrotik_ssl_verify,

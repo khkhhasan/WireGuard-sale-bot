@@ -277,7 +277,7 @@ async def test_server_settings_keep_credentials_ports_and_protocol_isolated(
 
     assert [item["port"] for item in captured] == [18728, 18729]
     assert [item["use_ssl"] for item in captured] == [False, True]
-    assert all(item["plaintext_login"] is False for item in captured)
+    assert [item["plaintext_login"] for item in captured] == [False, True]
     assert all(item["username"] == "alice" for item in captured)
 
 

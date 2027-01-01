@@ -121,7 +121,7 @@ def test_mikrotik_reads_public_server_spec_without_private_key(monkeypatch):
     ("use_ssl", "ssl_verify"),
     [(False, True), (True, True), (True, False)],
 )
-def test_mikrotik_login_uses_challenge_response_and_sanitizes_errors(
+def test_mikrotik_login_uses_tls_aware_auth_and_sanitizes_errors(
     monkeypatch, use_ssl, ssl_verify
 ):
     captured = {}
@@ -154,8 +154,9 @@ def test_mikrotik_login_uses_challenge_response_and_sanitizes_errors(
 
     assert captured["use_ssl"] is use_ssl
     assert captured["port"] == (8729 if use_ssl else 8728)
-    # Neither transport may send the API password as a clear-text login.
-    assert captured["plaintext_login"] is False
+    # Plaintext credentials are permitted only inside the TLS tunnel.  The
+    # non-SSL port must never receive a clear-text /login password.
+    assert captured["plaintext_login"] is use_ssl
     assert captured["ssl_verify"] is ssl_verify
     assert captured["ssl_verify_hostname"] is ssl_verify
     assert "do-not-leak" not in str(exc_info.value)

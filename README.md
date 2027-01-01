@@ -132,7 +132,7 @@ docker compose logs -f bot
 
 ## به‌روزرسانی نصب موجود
 
-شمارهٔ هر release در `app/version.py` با `APP_VERSION` ذخیره می‌شود و با دستور `/version` یا `/health` قابل دیدن است. این اولین نسخهٔ شماره‌دار `1.0.0` است؛ برای هر update بعدی patch را یک عدد بالا ببرید (مثلاً `1.0.1`، `1.0.2`) و برای feature جدید minor را بالا ببرید. بعد از update می‌توانید نسخه را بررسی کنید:
+شمارهٔ هر release در `app/version.py` با `APP_VERSION` ذخیره می‌شود و با دستور `/version` یا `/health` قابل دیدن است. نسخهٔ فعلی `1.0.1` است؛ برای هر update بعدی patch را یک عدد بالا ببرید (مثلاً `1.0.2`) و برای feature جدید minor را بالا ببرید. بعد از update می‌توانید نسخه را بررسی کنید:
 
 ```bash
 .venv/bin/python -c "from app.version import APP_VERSION; print(APP_VERSION)"
@@ -256,7 +256,7 @@ MIKROTIK_USE_SSL=false
 MIKROTIK_SSL_VERIFY=true
 ```
 
-Endpoint و Public Key سرور می‌توانند در تنظیمات شبکه وارد شوند یا برای محصول اول از interface MikroTik خوانده شوند. برای RouterOS 7 از API-SSL با گواهی معتبر استفاده کنید؛ تأیید گواهی و hostname به‌صورت پیش‌فرض فعال است و `MIKROTIK_SSL_VERIFY=false` فقط برای تست موقت و با هشدار در پنل مدیر در دسترس است. هر دو اتصال API و API-SSL از روش challenge-response استفاده می‌کنند و رمز API هرگز به‌صورت clear-text در فرمان login ارسال نمی‌شود. Endpoint باید برای کاربران قابل دسترس باشد؛ اگر host API با endpoint عمومی فرق دارد، آن را در `WIREGUARD_ENDPOINT` تنظیم کنید. اتصال واقعی MikroTik در این workspace آزمایش نشده است؛ قبل از Production با یک router تست شده در lab بررسی کنید. کنترلر هر ۶۰ ثانیه counters را می‌خواند و در صورت اتمام حجم یا انقضا Peer را حذف و سرویس را غیرفعال می‌کند؛ renewal Peer را دوباره می‌سازد و quota را ریست می‌کند.
+Endpoint و Public Key سرور می‌توانند در تنظیمات شبکه وارد شوند یا برای محصول اول از interface MikroTik خوانده شوند. برای RouterOS v7 جدید از API-SSL با گواهی معتبر استفاده کنید؛ ربات در این حالت رمز API را فقط داخل تونل TLS و با روش plaintext login ارسال می‌کند. در API غیررمز شده از legacy challenge-response استفاده می‌شود و رمز clear-text هرگز روی آن پورت ارسال نمی‌شود؛ روی RouterOS جدید ممکن است API غیررمز شده با legacy auth کار نکند و باید API-SSL را فعال کنید. `MIKROTIK_SSL_VERIFY=false` فقط برای تست موقت است و برای production باید certificate verification و hostname verification فعال باشد. Endpoint باید برای کاربران قابل دسترس باشد؛ اگر host API با endpoint عمومی فرق دارد، آن را در `WIREGUARD_ENDPOINT` تنظیم کنید. اتصال واقعی MikroTik در این workspace آزمایش نشده است؛ قبل از Production با یک router تست شده در lab بررسی کنید. کنترلر هر ۶۰ ثانیه counters را می‌خواند و در صورت اتمام حجم یا انقضا Peer را حذف و سرویس را غیرفعال می‌کند؛ renewal Peer را دوباره می‌سازد و quota را ریست می‌کند.
 
 #### سرورهای چندگانه و Address pool
 
