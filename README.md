@@ -28,6 +28,7 @@
 - SQLite برای توسعه و PostgreSQL برای Docker Compose
 - initialization نسخه‌دار و idempotent schema با جدول `schema_migrations`
 - backup/restore رمزنگاری‌شده و قابل استفاده برای SQLite و PostgreSQL
+- یادآوری انقضا با dedupe پایدار و بکاپ روزانه رمزنگاری‌شده با زمان Asia/Tehran و ارسال اختیاری به کانال
 - کسر اتمیک موجودی و claim اتمیک سفارش برای کاهش ریسک پرداخت تکراری
 - دفترکل append-only با `WalletTransaction`، موجودی پس از هر سند و کلید idempotency برای جلوگیری از پرداخت تکراری
 - معرف با لینک `/start`، یافتن با `@username` یا شماره موبایل، پاداش معرف و بازگشت به کیف پول خریدار با Snapshot نرخ‌ها
@@ -43,7 +44,7 @@
 2. مدیریت چند MikroTik، انتقال کاربر، مانیتورینگ ظرفیت و صف شبکه
 3. درگاه پرداخت آنلاین، reconciliation بانکی و outbox مقاوم در برابر crash
 4. مانیتورینگ پیشرفته، امنیت چندسطحی مدیران و outbox مقاوم در برابر crash
-5. آموزش و سایر ماژول‌های بازاریابی؛ trial accounts و schedulerهای پیشرفته هنوز در فاز بعدی هستند
+5. آموزش و سایر ماژول‌های بازاریابی؛ trial accounts، auto-renew و schedulerهای پیشرفته هنوز در فاز بعدی هستند
 6. آزمون lab روی RouterOS واقعی و verification سرویس systemd در VPS هدف
 
 بنابراین فعلاً خرید با `PROVISIONER=none` عمداً مسدود می‌شود؛ هیچ Peer ساختگی یا کانفیگ تقلبی تحویل داده نمی‌شود.
@@ -191,6 +192,14 @@ tail -100 /opt/wireguard-sale-bot/bot.log
 معرف با `/start REFERRER_ID` یا `/referral @username` ثبت می‌شود. شمارهٔ موبایل با `/my_phone` برای یافتن معرف قابل استفاده است. نرخ پاداش و بازگشت به کیف پول در زمان سفارش snapshot می‌شوند؛ بازگشت buyer یک credit جدید در کیف پول اوست، نه تخفیف مستقیم روی همان سفارش. مدیر می‌تواند نرخ‌ها را در پنل تنظیمات و رابط معرف کاربر را با `/admin_referral` تغییر دهد.
 
 کوپن درصد یا مبلغ ثابت با `/coupon` ساخته می‌شود. ظرفیت کوپن هنگام ساخت سفارش رزرو و هنگام پرداخت قطعی به `used` تبدیل می‌شود؛ رد رسید رزرو را آزاد و refund لازم را ثبت می‌کند. گزارش XLSX شامل برگه‌های `WalletTransactions`، `Referrals`، `Coupons` و `Commissions` است.
+
+## scheduler، یادآوری و بکاپ روزانه
+
+scheduler در همان process ربات اجرا می‌شود و polling یا traffic accounting را متوقف نمی‌کند. یادآوری برای سرویس‌های active در پنجرهٔ `REMINDER_DAYS` (پیش‌فرض ۳ روز) ارسال می‌شود. کلید claim اتمیک در `settings` و رکورد `AuditLog` از ارسال تکراری پس از restart یا اجرای چند worker جلوگیری می‌کند؛ در صورت خطای عادی ارسال تلگرام، claim برای retry آزاد می‌شود.
+
+بکاپ روزانه به‌صورت پیش‌فرض خاموش است. با `BACKUP_ENABLED=true` و `BACKUP_TIME=HH:MM` (به وقت Asia/Tehran) فایل رمزنگاری‌شده با permissions `600` در `BACKUP_DIRECTORY` ساخته می‌شود. `BACKUP_CHANNEL_ID` اختیاری است؛ در صورت تنظیم، bot باید administrator کانال باشد و فایل به آن ارسال شود. `BACKUP_RETENTION` تعداد فایل‌های نگه‌داشته‌شده را محدود می‌کند. اگر ربات پس از ساعت زمان‌بندی روشن شود، همان روز یک بار catch-up انجام می‌دهد. این scheduler auto-renew یا trial account نیست.
+
+تنظیمات یادآوری و بکاپ از مسیر **`/admin` → تنظیمات → یادآوری انقضا و بکاپ روزانه** نیز قابل ویرایش‌اند. وضعیت scheduler در `/health` نمایش داده می‌شود.
 
 ## backup و restore رمزنگاری‌شده
 

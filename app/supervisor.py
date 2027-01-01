@@ -61,7 +61,8 @@ class BotSupervisor:
             if action == "stop":
                 break
             # A restart request starts a fresh Bot, Dispatcher, FSM storage,
-            # and polling task. The traffic controller is supervised separately.
+            # and polling task. Traffic and background scheduling are supervised
+            # separately so their persistent tasks survive polling generations.
 
     async def _run_generation(self) -> str:
         bot = self._bot_factory()

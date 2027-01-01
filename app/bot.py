@@ -64,6 +64,7 @@ from .runtime import (
     get_runtime_settings,
     set_runtime_setting,
 )
+from .scheduler import BackgroundScheduler
 from .services import (
     BusinessError,
     adjust_wallet,
@@ -110,6 +111,7 @@ class MikrotikServerForm(StatesGroup):
 
 _supervisor: BotSupervisor | None = None
 _traffic_task: asyncio.Task | None = None
+_scheduler_task: asyncio.Task | None = None
 
 
 def is_admin(user_id: int) -> bool:
@@ -1512,15 +1514,24 @@ def _controller_running() -> bool:
     return _traffic_task is not None and not _traffic_task.done()
 
 
+def _scheduler_running() -> bool:
+    return _scheduler_task is not None and not _scheduler_task.done()
+
+
 async def _health_text() -> str:
     async with SessionLocal() as session:
-        status = await collect_health(session, controller_running=_controller_running())
+        status = await collect_health(
+            session,
+            controller_running=_controller_running(),
+            scheduler_running=_scheduler_running(),
+        )
     return (
         "🩺 <b>وضعیت سامانه</b>\n"
         f"دیتابیس: ✅ متصل ({esc(status['database_engine'])})\n"
         f"Provisioner: <code>{esc(status['provisioner'])}</code>\n"
         f"MikroTik: {'✅ پیکربندی شده' if status['mikrotik_configured'] else '⛔ ناقص'}\n"
         f"Traffic controller: {'✅ در حال اجرا' if status['traffic_controller'] == 'running' else '⛔ متوقف'}\n"
+        f"Background scheduler: {'✅ در حال اجرا' if status['scheduler'] == 'running' else '⛔ متوقف'}\n"
         f"کاربران: {status['users']} | سرویس فعال: {status['active_services']} | در انتظار: {status['pending_orders']}"
     )
 
@@ -2049,10 +2060,42 @@ async def admin_settings_callback(callback: CallbackQuery) -> None:
         [button("تغییر حالت تعمیرات", "admin:settings:toggle_maintenance")],
         [button("ویرایش اطلاعات کارت", "admin:settings:edit_bank")],
         [button("🎁 تنظیمات معرف و پورسانت", "admin:settings:referral")],
+        [button("⏰ یادآوری انقضا و بکاپ روزانه", "admin:settings:scheduler")],
         [button("🎟 کوپن‌های تخفیف", "admin:coupons")],
         back_row("admin:open"),
     ])
     await edit_or_answer(callback, text, keyboard)
+
+
+@router.callback_query(F.data == "admin:settings:scheduler")
+async def admin_scheduler_settings_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await callback.answer()
+    async with SessionLocal() as session:
+        runtime = await get_runtime_settings(session)
+    await edit_or_answer(
+        callback,
+        "⏰ <b>یادآوری و بکاپ</b>\n"
+        f"یادآوری: {'فعال' if runtime.reminder_enabled else 'غیرفعال'} | "
+        f"پنجره: {runtime.reminder_days} روز\n"
+        f"بکاپ روزانه: {'فعال' if runtime.backup_enabled else 'غیرفعال'} | "
+        f"ساعت: {runtime.backup_time} (Asia/Tehran)\n"
+        f"پوشه: <code>{esc(runtime.backup_directory)}</code> | "
+        f"نگهداری: {runtime.backup_retention} فایل\n"
+        f"کانال مقصد: <code>{runtime.backup_channel_id or 'تنظیم نشده'}</code>",
+        markup([
+            [button("یادآوری", "admin:settings:edit:reminder_enabled"),
+             button("پنجره یادآوری", "admin:settings:edit:reminder_days")],
+            [button("بکاپ روزانه", "admin:settings:edit:backup_enabled"),
+             button("ساعت بکاپ", "admin:settings:edit:backup_time")],
+            [button("پوشه بکاپ", "admin:settings:edit:backup_directory"),
+             button("کانال مقصد", "admin:settings:edit:backup_channel_id")],
+            [button("تعداد نگهداری", "admin:settings:edit:backup_retention")],
+            back_row("admin:settings"),
+        ]),
+    )
 
 
 @router.callback_query(F.data == "admin:settings:referral")
@@ -2604,6 +2647,10 @@ async def runtime_setting_value_handler(message: Message, state: FSMContext) -> 
         "wireguard_address_pool",
         "wireguard_dns",
         "mikrotik_wireguard_interface",
+        "reminder_days",
+        "backup_time",
+        "backup_directory",
+        "backup_retention",
     }
     if not value and key in required_values:
         await message.answer("این مقدار نمی‌تواند خالی باشد.")
@@ -2623,8 +2670,20 @@ async def runtime_setting_value_handler(message: Message, state: FSMContext) -> 
             percent = float(value)
             if not 0 <= percent <= 100:
                 raise ValueError
+        if key in {"reminder_days", "backup_retention"} and value:
+            number = int(value)
+            if key == "reminder_days" and not 0 <= number <= 30:
+                raise ValueError
+            if key == "backup_retention" and not 1 <= number <= 365:
+                raise ValueError
+        if key == "backup_channel_id" and value:
+            int(value)
+        if key == "backup_time" and value:
+            hour, minute = map(int, value.split(":"))
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                raise ValueError
         if (
-            key == "referral_enabled"
+            key in {"referral_enabled", "reminder_enabled", "backup_enabled"}
             and value
             and value.lower() not in {"true", "false", "1", "0", "yes", "no", "on", "off"}
         ):
@@ -2665,7 +2724,7 @@ def make_dispatcher() -> Dispatcher:
 
 
 async def main() -> None:
-    global _supervisor, _traffic_task
+    global _supervisor, _traffic_task, _scheduler_task
     if not settings.bot_token:
         raise SystemExit("BOT_TOKEN is missing. Copy .env.example to .env and set it.")
     if not settings.admin_ids:
@@ -2682,7 +2741,10 @@ async def main() -> None:
     _supervisor = supervisor
     traffic_controller = TrafficController(SessionLocal)
     _traffic_task = asyncio.create_task(traffic_controller.run())
+    scheduler = BackgroundScheduler(SessionLocal, make_bot)
+    _scheduler_task = asyncio.create_task(scheduler.run())
     traffic_task = _traffic_task
+    scheduler_task = _scheduler_task
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -2690,15 +2752,17 @@ async def main() -> None:
         except NotImplementedError:
             # Windows/event loops without Unix signal support.
             pass
-    logger.info("Starting Telegram bot and MikroTik traffic controller")
+    logger.info("Starting Telegram bot, traffic controller, and background scheduler")
     try:
         await supervisor.run()
     finally:
         supervisor.stop()
         traffic_task.cancel()
-        await asyncio.gather(traffic_task, return_exceptions=True)
+        scheduler_task.cancel()
+        await asyncio.gather(traffic_task, scheduler_task, return_exceptions=True)
         _supervisor = None
         _traffic_task = None
+        _scheduler_task = None
 
 
 if __name__ == "__main__":

@@ -46,7 +46,38 @@ class Settings(BaseSettings):
     referral_reward_percent: float = 5.0
     referral_discount_percent: float = 0.0
 
-    @field_validator("default_product_price", "mikrotik_server_id", mode="before")
+    reminder_enabled: bool = True
+    reminder_days: int = 3
+    backup_enabled: bool = False
+    backup_time: str = "03:00"
+    backup_directory: str = "backups"
+    backup_channel_id: int | None = None
+    backup_retention: int = 30
+
+    @field_validator("reminder_days", "backup_retention", mode="before")
+    @classmethod
+    def scheduler_number_bounds(cls, value, info):
+        if value in (None, ""):
+            value = 3 if info.field_name == "reminder_days" else 30
+        value = int(value)
+        maximum = 30 if info.field_name == "reminder_days" else 365
+        minimum = 1 if info.field_name == "backup_retention" else 0
+        return min(max(value, minimum), maximum)
+
+    @field_validator("backup_time")
+    @classmethod
+    def backup_time_format(cls, value):
+        try:
+            hour, minute = map(int, value.split(":"))
+            if 0 <= hour <= 23 and 0 <= minute <= 59:
+                return f"{hour:02d}:{minute:02d}"
+        except (ValueError, AttributeError):
+            pass
+        raise ValueError("backup_time must use HH:MM (24-hour)")
+
+    @field_validator(
+        "default_product_price", "mikrotik_server_id", "backup_channel_id", mode="before"
+    )
     @classmethod
     def empty_optional_number_is_unset(cls, value):
         return None if value in (None, "") else value

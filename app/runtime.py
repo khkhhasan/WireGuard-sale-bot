@@ -29,7 +29,18 @@ RUNTIME_FIELDS = (
     "referral_enabled",
     "referral_reward_percent",
     "referral_discount_percent",
+    "reminder_enabled",
+    "reminder_days",
+    "backup_enabled",
+    "backup_time",
+    "backup_directory",
+    "backup_channel_id",
+    "backup_retention",
 )
+
+BOOLEAN_RUNTIME_FIELDS = frozenset({
+    "referral_enabled", "reminder_enabled", "backup_enabled",
+})
 
 SENSITIVE_FIELDS = frozenset({"mikrotik_password", "bank_card_number"})
 
@@ -55,6 +66,13 @@ EDITABLE_RUNTIME_FIELDS = frozenset(
         "referral_enabled",
         "referral_reward_percent",
         "referral_discount_percent",
+        "reminder_enabled",
+        "reminder_days",
+        "backup_enabled",
+        "backup_time",
+        "backup_directory",
+        "backup_channel_id",
+        "backup_retention",
     }
 )
 
@@ -84,7 +102,9 @@ async def get_runtime_settings(session: AsyncSession) -> Settings:
             if field in {
                 "default_product_price", "mikrotik_server_id",
                 "referral_reward_percent", "referral_discount_percent",
-                "referral_enabled",
+                "referral_enabled", "reminder_enabled", "reminder_days",
+                "backup_enabled", "backup_time", "backup_directory",
+                "backup_channel_id", "backup_retention",
             } and value == "":
                 continue
             overrides[field] = value
@@ -97,8 +117,11 @@ async def get_runtime_settings(session: AsyncSession) -> Settings:
 async def set_runtime_setting(session: AsyncSession, key: str, value: str) -> Setting:
     if key not in RUNTIME_FIELDS and key != "maintenance":
         raise ValueError("این تنظیم قابل ویرایش نیست.")
-    if key == "referral_enabled" and value:
-        value = "true" if value.lower() in {"true", "1", "yes", "on"} else "false"
+    if key in BOOLEAN_RUNTIME_FIELDS and value:
+        normalized = value.lower()
+        if normalized not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+            raise ValueError("مقدار بولین معتبر نیست.")
+        value = "true" if normalized in {"true", "1", "yes", "on"} else "false"
     row = await session.get(Setting, key)
     stored_value = encrypt_setting_value(key, value)
     if row is None:
