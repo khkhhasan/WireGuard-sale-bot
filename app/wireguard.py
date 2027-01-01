@@ -1,6 +1,7 @@
 import subprocess
 from dataclasses import dataclass
 from typing import Protocol
+from urllib.parse import quote, urlencode
 
 from .config import Settings, get_settings
 from .models import Service
@@ -276,3 +277,28 @@ def build_config(service: Service) -> str:
         "PersistentKeepalive = 25",
         "",
     ])
+
+
+def build_wireguard_uri(service: Service, name: str | None = None) -> str:
+    """Build the project's copyable ``wireguard://`` URI for the owner.
+
+    The URI intentionally contains the same private key as the .conf file.
+    Callers must only send it to the service owner and must never log it.
+    AllowedIPs and the keepalive value are included so the URI does not lose
+    peer settings from the .conf file. There is no MTU or pre-shared-key value
+    on ``Service`` (and none in ``build_config``), so neither is invented here.
+    """
+    private_key = decrypt_private_key(service.private_key_encrypted)
+    query: dict[str, str] = {
+        "publickey": service.server_public_key,
+        "address": service.address,
+        "allowedips": service.allowed_ips,
+    }
+    if service.dns:
+        query["dns"] = service.dns
+    query["keepalive"] = "25"
+    peer_name = name or f"WireGuard Peer {service.username or service.service_ref}"
+    return (
+        f"wireguard://{quote(private_key, safe='')}@{service.endpoint}"
+        f"?{urlencode(query, quote_via=quote)}#{quote(peer_name, safe='')}"
+    )

@@ -75,7 +75,7 @@ from .services import (
 )
 from .supervisor import BotSupervisor
 from .traffic import TrafficController
-from .wireguard import ProvisioningError, build_config
+from .wireguard import ProvisioningError, build_config, build_wireguard_uri
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -284,19 +284,43 @@ async def wallet_buy_callback(callback: CallbackQuery) -> None:
         async with SessionLocal() as session:
             provisioner = await get_provisioner_for_session(session)
             service = await wallet_purchase(session, callback.from_user.id, product_id, provisioner)
-        config = build_config(service)
+    except BusinessError as exc:
+        await callback.message.answer(f"❌ {esc(exc)}")
+        return
+    except ProvisioningError:
+        # Raw provisioner errors can contain connection credentials.
+        logger.warning("Wallet provisioning failed")
+        await callback.message.answer(
+            "❌ خرید به دلیل خطای پروویژنینگ ناموفق بود؛ عملیات بررسی شد."
+        )
+        return
+    except Exception as exc:  # noqa: BLE001 - return a safe, non-sensitive error
+        logger.warning("Wallet purchase failed (%s)", type(exc).__name__)
+        await callback.message.answer("❌ خطای غیرمنتظره؛ مبلغ کسر نشده یا عملیات بررسی شد. دوباره تلاش کنید.")
+        return
+
+    try:
+        await send_config(
+            callback.bot, service, owner_id=callback.from_user.id
+        )
+    except Exception as exc:  # noqa: BLE001 - delivery must not expose payloads
+        # The purchase is already committed. Never include a config/URI payload
+        # in logs or in the error shown to the triggering chat.
+        logger.warning("Could not deliver wallet config (%s)", type(exc).__name__)
+        await callback.message.answer(
+            "❌ ارسال کانفیگ ناموفق بود؛ از «سرویس‌های من» دوباره تلاش کنید."
+        )
+        return
+
+    try:
         await callback.message.answer(
             f"✅ خرید موفق شد.\nشناسه سرویس: <code>{esc(service.service_ref)}</code>\n"
-            f"انقضا: {format_datetime(service.expires_at)}\nفایل کانفیگ هم ارسال شد."
+            f"انقضا: {format_datetime(service.expires_at)}\nفایل کانفیگ و لینک هم ارسال شد."
         )
-        await callback.message.answer_document(
-            document=BufferedInputFile(config.encode(), filename=f"{service.service_ref}.conf")
+    except Exception as exc:  # noqa: BLE001 - confirmation is best-effort
+        logger.warning(
+            "Wallet purchase confirmation failed (%s)", type(exc).__name__
         )
-    except (BusinessError, ProvisioningError) as exc:
-        await callback.message.answer(f"❌ {esc(exc)}")
-    except Exception:
-        logger.exception("Wallet purchase failed")
-        await callback.message.answer("❌ خطای غیرمنتظره؛ مبلغ کسر نشده یا عملیات بررسی شد. دوباره تلاش کنید.")
 
 
 @router.callback_query(F.data.startswith("buy:card:"))
@@ -459,10 +483,44 @@ async def service_open_callback(callback: CallbackQuery) -> None:
     await callback.message.answer(text, reply_markup=service_keyboard(service))
 
 
-async def send_config(message: Message, service: Service) -> None:
+def config_link_text(uri: str) -> str:
+    """Return plain text so the URI is copied exactly, without HTML parsing."""
+    return (
+        "🔗 لینک WireGuard (قابل کپی)\n"
+        "⚠️ این لینک Private Key دارد؛ فقط برای صاحب سرویس نگه دارید و در گروه "
+        "یا چت عمومی ارسال نکنید.\n\n"
+        f"{uri}"
+    )
+
+
+async def send_config(bot: Bot, service: Service, *, owner_id: int) -> None:
+    """Send both config artifacts only to the owning service user.
+
+    ``owner_id`` is checked before decrypting either payload. In particular, a
+    button or command received in a group must never cause delivery to that
+    group's chat; the stored service owner is always the Telegram recipient.
+    """
+    if owner_id != service.user_id:
+        raise PermissionError("WireGuard config owner mismatch")
+
+    # Build both payloads before sending so a URI encoding error cannot leave a
+    # user with only half of the requested delivery. Neither value is logged.
     config = build_config(service)
-    await message.answer_document(
-        document=BufferedInputFile(config.encode(), filename=f"{service.service_ref}.conf")
+    uri = build_wireguard_uri(service)
+    recipient_id = service.user_id
+    await bot.send_document(
+        chat_id=recipient_id,
+        document=BufferedInputFile(
+            config.encode(), filename=f"{service.service_ref}.conf"
+        ),
+    )
+    await bot.send_message(
+        chat_id=recipient_id,
+        text=config_link_text(uri),
+        # The bot has a global HTML default. Explicitly disable parsing here so
+        # the copyable URI is sent byte-for-byte rather than as HTML markup.
+        parse_mode=None,
+        disable_web_page_preview=True,
     )
 
 
@@ -476,9 +534,12 @@ async def service_config_callback(callback: CallbackQuery) -> None:
             await callback.message.answer("سرویس یافت نشد.")
             return
         try:
-            await send_config(callback.message, service)
-        except Exception:
-            logger.exception("Could not build client config")
+            await send_config(
+                callback.bot, service, owner_id=callback.from_user.id
+            )
+        except Exception as exc:  # noqa: BLE001 - do not log key payloads
+            # Do not log exception payloads: config builders handle private keys.
+            logger.warning("Could not deliver client config (%s)", type(exc).__name__)
             await callback.message.answer("❌ ساخت کانفیگ با خطا مواجه شد.")
 
 
@@ -499,9 +560,12 @@ async def config_command(message: Message, command: CommandObject) -> None:
             await message.answer("سرویس یافت نشد.")
             return
         try:
-            await send_config(message, service)
-        except Exception:
-            logger.exception("Could not build client config")
+            await send_config(
+                message.bot, service, owner_id=message.from_user.id
+            )
+        except Exception as exc:  # noqa: BLE001 - do not log key payloads
+            # Keep private-key and URI material out of logs and triggering chats.
+            logger.warning("Could not deliver client config (%s)", type(exc).__name__)
             await message.answer("❌ ساخت کانفیگ با خطا مواجه شد.")
 
 
@@ -1170,7 +1234,6 @@ async def admin_order_approve_callback(callback: CallbackQuery) -> None:
     await callback.answer("در حال تأیید…")
     order = None
     service = None
-    config = None
     try:
         async with SessionLocal() as session:
             provisioner = await get_provisioner_for_session(session)
@@ -1178,40 +1241,67 @@ async def admin_order_approve_callback(callback: CallbackQuery) -> None:
             if order.kind == "purchase":
                 result = await session.execute(select(Service).where(Service.order_id == order.id))
                 service = result.scalar_one_or_none()
-    except (BusinessError, ProvisioningError) as exc:
+    except BusinessError as exc:
+        # BusinessError messages are fixed validation messages, unlike raw
+        # provisioner exceptions which can contain connection credentials.
         await callback.message.answer(f"❌ {esc(exc)}")
         return
-    except Exception:
-        logger.exception("Order approval failed")
+    except ProvisioningError:
+        logger.warning("Order provisioning failed")
+        await callback.message.answer(
+            "❌ تأیید سفارش به دلیل خطای پروویژنینگ ناموفق بود."
+        )
+        return
+    except Exception as exc:  # noqa: BLE001 - never log raw approval payloads
+        # Never log raw approval exceptions: provisioner errors can contain
+        # credentials or key material.
+        logger.warning("Order approval failed (%s)", type(exc).__name__)
         await callback.message.answer("❌ تأیید با خطا مواجه شد؛ سفارش به وضعیت قبلی برگردانده شد.")
         return
 
     # The database transaction is already committed. A Telegram delivery
     # failure must not be reported as a failed/pending financial order.
     try:
-        if service is not None:
-            config = build_config(service)
-        if service is not None and config is not None:
+        if service is not None and service.user_id == order.user_id:
             await callback.bot.send_message(
                 order.user_id,
                 f"✅ سفارش شما تأیید شد. شناسه سرویس: <code>{esc(service.service_ref)}</code>",
             )
-            await callback.bot.send_document(
+            await send_config(
+                callback.bot, service, owner_id=order.user_id
+            )
+        elif service is not None:
+            # A corrupt/mismatched order must never turn into a key delivery to
+            # either the administrator's chat or a different Telegram user.
+            logger.warning(
+                "Approved order owner mismatch (order=%s, service=%s)",
+                order.id,
+                service.id,
+            )
+            await callback.bot.send_message(
                 order.user_id,
-                document=BufferedInputFile(config.encode(), filename=f"{service.service_ref}.conf"),
+                f"✅ درخواست #{order.id} تأیید شد؛ کانفیگ به دلیل ناهماهنگی مالک سرویس ارسال نشد.",
             )
         else:
-            await callback.bot.send_message(order.user_id, f"✅ درخواست #{order.id} تأیید و کیف پول شارژ شد.")
-    except Exception:
-        logger.exception("Approved order notification failed")
-        if service is not None:
+            await callback.bot.send_message(
+                order.user_id,
+                f"✅ درخواست #{order.id} تأیید و کیف پول شارژ شد.",
+            )
+    except Exception as exc:  # noqa: BLE001 - never log notification payloads
+        logger.warning(
+            "Approved order notification failed (%s)", type(exc).__name__
+        )
+        if service is not None and service.user_id == order.user_id:
             try:
                 await callback.bot.send_message(
-                    order.user_id,
+                    service.user_id,
                     f"✅ سفارش تأیید شد. برای دریافت مجدد کانفیگ از <code>/config {esc(service.service_ref)}</code> استفاده کنید.",
                 )
-            except Exception:
-                logger.exception("Could not send fallback config notification")
+            except Exception as fallback_exc:  # noqa: BLE001 - best-effort fallback
+                logger.warning(
+                    "Could not send fallback config notification (%s)",
+                    type(fallback_exc).__name__,
+                )
     await edit_or_answer(callback, f"✅ سفارش #{order_id} تأیید شد.")
 
 

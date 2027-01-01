@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
@@ -8,6 +9,8 @@ from app.wireguard import (
     MikroTikProvisioner,
     PeerSpec,
     ProvisioningError,
+    build_config,
+    build_wireguard_uri,
 )
 
 
@@ -129,3 +132,46 @@ def test_mikrotik_modern_login_requires_tls_and_errors_are_sanitized(
     assert captured["plaintext_login"] is expected_plaintext_login
     assert captured["ssl_verify"] is ssl_verify
     assert "do-not-leak" not in str(exc_info.value)
+
+
+def test_wireguard_uri_encodes_credentials_and_preserves_peer_settings(monkeypatch):
+    service = SimpleNamespace(
+        private_key_encrypted="encrypted",
+        endpoint="vpn.example.com:51820",
+        server_public_key="server+/=",
+        address="10.8.0.2/32",
+        allowed_ips="0.0.0.0/0, ::/0",
+        dns="1.1.1.1,8.8.8.8",
+        username="peer1",
+        service_ref="SVC-1",
+    )
+    monkeypatch.setattr(
+        "app.wireguard.decrypt_private_key", lambda _encrypted: "private+/="
+    )
+
+    uri = build_wireguard_uri(service)
+    parsed = urlsplit(uri)
+    query = parse_qs(parsed.query)
+
+    assert parsed.scheme == "wireguard"
+    assert unquote(parsed.username) == "private+/="
+    assert parsed.hostname == "vpn.example.com"
+    assert parsed.port == 51820
+    assert query == {
+        "publickey": ["server+/="],
+        "address": ["10.8.0.2/32"],
+        "allowedips": ["0.0.0.0/0, ::/0"],
+        "dns": ["1.1.1.1,8.8.8.8"],
+        "keepalive": ["25"],
+    }
+    assert unquote(parsed.fragment) == "WireGuard Peer peer1"
+    assert "private%2B%2F%3D" in uri
+    assert "private+/=" not in uri
+    assert "%20" in uri
+    assert "mtu" not in query
+    assert "presharedkey" not in query
+
+    config = build_config(service)
+    assert "PrivateKey = private+/=" in config
+    assert "AllowedIPs = 0.0.0.0/0, ::/0" in config
+    assert "PersistentKeepalive = 25" in config
